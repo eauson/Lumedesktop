@@ -1,0 +1,829 @@
+diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
+new file mode 100644
+index 0000000..b9dada1
+--- /dev/null
++++ b/.github/workflows/build.yml
+@@ -0,0 +1,39 @@
++name: Build Lume Desktop (Windows x64)
++
++on:
++  workflow_dispatch:
++  push:
++    branches: [ main ]
++
++jobs:
++  build-windows:
++    runs-on: windows-latest
++    steps:
++      - name: Checkout repository
++        uses: actions/checkout@v4
++
++      - name: Setup MSVC x64 environment
++        uses: ilammy/msvc-dev-cmd@v1
++        with:
++          arch: x64
++
++      - name: Configure CMake (windows-release)
++        shell: cmd
++        run: |
++          chcp 65001
++          cd native-rebuild
++          cmake --preset windows-release
++
++      - name: Build Lume Desktop (windows-release)
++        shell: cmd
++        run: |
++          chcp 65001
++          cd native-rebuild
++          cmake --build --preset windows-release
++
++      - name: Upload build output (LumeShell.exe & runtime)
++        uses: actions/upload-artifact@v4
++        with:
++          name: LumeDesktop-win64-telegram
++          path: build-artifacts/native-rebuild/release/
++          retention-days: 14
+diff --git a/native-rebuild/apps/shell/dynamic_island_session.cpp b/native-rebuild/apps/shell/dynamic_island_session.cpp
+index 8a14b26..57f0917 100644
+--- a/native-rebuild/apps/shell/dynamic_island_session.cpp
++++ b/native-rebuild/apps/shell/dynamic_island_session.cpp
+@@ -55,6 +55,7 @@ constexpr HistorySourceName HistorySources[] = {
+     {"temperature", L"降温", L"Temperature drop"},
+     {"qq", L"QQ 通知", L"QQ"},
+     {"wechat", L"微信提醒", L"WeChat"},
++    {"telegram", L"Telegram 提醒", L"Telegram"},
+ };
+ const HistorySourceName* FindHistorySource(std::string_view kind) {
+     const auto found = std::find_if(std::begin(HistorySources), std::end(HistorySources),
+@@ -271,7 +272,7 @@ struct DynamicIslandSession::Impl {
+         const auto found = FindHistoryEntry(id);
+         if (found == reminderHistory.end()) return false;
+         const auto kind = found->kind;
+-        if (kind == "qq" || kind == "wechat") return notificationReceiver.OpenApp(kind, NotificationOpenOrigin::History);
++        if (kind == "qq" || kind == "wechat" || kind == "telegram") return notificationReceiver.OpenApp(kind, NotificationOpenOrigin::History);
+         if (kind == "todo" && !found->taskId.empty() && options.todos.openTask) {
+             const auto taskId = found->taskId;
+             options.todos.openTask(taskId);
+@@ -334,7 +335,7 @@ struct DynamicIslandSession::Impl {
+         };
+     }
+     bool PresentNotification(IslandNotification notice) {
+-        const auto body = notice.icon == "qq" || notice.icon == "wechat" ? std::wstring_view{} : std::wstring_view{notice.body};
++        const auto body = notice.icon == "qq" || notice.icon == "wechat" || notice.icon == "telegram" ? std::wstring_view{} : std::wstring_view{notice.body};
+         notice.shown = RecordWhenShown(notice.icon, notice.title, body);
+         bool accepted = false;
+         EachWindow([&](auto& target) { accepted = target.ShowNotification(notice) || accepted; });
+@@ -588,13 +589,13 @@ struct DynamicIslandSession::Impl {
+         const bool weather=p.weatherSevere||p.weatherRain||p.weatherTemperatureDrop;
+         return {{"islandEnabled",notificationsEnabled},{"care",!care?"off":notificationsEnabled?"active":"island-off"},
+             {"weather",!weather?"off":!notificationsEnabled?"island-off":context.weather.available&&!context.weather.failed&&context.weatherAgeMs<=IslandReminderScheduler::MaxWeatherAgeMillis?"active":"waiting"},
+-            {"qq",receiver.qq},{"wechat",receiver.wechat},{"qqRealtime",notificationsEnabled&&receiver.qqRealtime}};
++            {"qq",receiver.qq},{"wechat",receiver.wechat},{"telegram",receiver.telegram},{"qqRealtime",notificationsEnabled&&receiver.qqRealtime}};
+     }
+     std::wstring NotificationsState(std::wstring_view base={}) const {
+         const auto text=base.empty()?notificationPreferences.State():std::wstring(base);
+         auto state=nlohmann::json::parse(text);const auto runtime=NotificationRuntime();
+         const auto& p=notificationPreferences.Snapshot();
+-        const bool receiving=notificationsEnabled&&((p.messagesQQ&&(runtime["qq"]=="connected"||runtime["qq"]=="attention"))||(p.messagesWeChat&&runtime["wechat"]=="listening"));
++        const bool receiving=notificationsEnabled&&((p.messagesQQ&&(runtime["qq"]=="connected"||runtime["qq"]=="attention"))||(p.messagesWeChat&&runtime["wechat"]=="listening")||(p.messagesTelegram&&runtime["telegram"]=="listening"));
+         state["runtime"]=runtime;state["receiving"]=receiving;state["availability"]=receiving?"ready":"not-connected";
+         const auto encoded=state.dump(-1,' ',true);return {encoded.begin(),encoded.end()};
+     }
+@@ -728,7 +729,7 @@ struct DynamicIslandSession::Impl {
+         if(encoded==lastNotificationRuntime)return;
+         lastNotificationRuntime=encoded;
+         diag::Log("island-notifications","runtime enabled="+std::string(notificationsEnabled?"true":"false")+
+-            " qq="+runtime["qq"].get<std::string>()+" wechat="+runtime["wechat"].get<std::string>()+
++            " qq="+runtime["qq"].get<std::string>()+" wechat="+runtime["wechat"].get<std::string>()+" telegram="+runtime["telegram"].get<std::string>()+
+             " qqMode="+(runtime["qqRealtime"].get<bool>()?std::string("events"):std::string("polling")));
+         if(options.notify)options.notify(NotificationsState());
+     }
+@@ -789,8 +790,8 @@ struct DynamicIslandSession::Impl {
+     void SyncNotifications(bool enabled,bool clear=false){
+         notificationsEnabled=enabled;
+         const auto& p=notificationPreferences.Snapshot();
+-        SyncNotificationWake(enabled&&(p.messagesQQ||p.messagesWeChat||(p.offWorkEnabled&&p.offWorkStyle=="squidward")));
+-        notificationReceiver.Configure({enabled,p.messagesQQ,p.messagesWeChat,p.messagePreview});
++        SyncNotificationWake(enabled&&(p.messagesQQ||p.messagesWeChat||p.messagesTelegram||(p.offWorkEnabled&&p.offWorkStyle=="squidward")));
++        notificationReceiver.Configure({enabled,p.messagesQQ,p.messagesWeChat,p.messagesTelegram,p.messagePreview});
+         if(clear||!enabled)ClearNotifications();
+         if(!enabled){auto configured=p;configured.waterEnabled=configured.standEnabled=configured.sleepEnabled=configured.offWorkEnabled=false;
+             configured.weatherSevere=configured.weatherRain=configured.weatherTemperatureDrop=false;reminderScheduler.Tick(configured,NotificationContext());}
+@@ -818,7 +819,8 @@ struct DynamicIslandSession::Impl {
+         auto tick=NotificationContext();
+         const auto receiverState=notificationReceiver.Snapshot();
+         if(((lastReceiverState.qq=="connected"||lastReceiverState.qq=="attention")&&receiverState.qq!="connected"&&receiverState.qq!="attention")||
+-            (lastReceiverState.wechat=="listening"&&receiverState.wechat!="listening"))ClearNotifications();
++            (lastReceiverState.wechat=="listening"&&receiverState.wechat!="listening")||
++            (lastReceiverState.telegram=="listening"&&receiverState.telegram!="listening"))ClearNotifications();
+         lastReceiverState=receiverState;
+         for(auto& reminder:reminderScheduler.Tick(p,tick)){
+             constexpr const char* reminderIcons[]={"water","stand","sleep","severe","rain","temperature","off-work"};
+@@ -835,11 +837,11 @@ struct DynamicIslandSession::Impl {
+             QueueNotification(std::move(notice));
+         }
+         for(auto& message:notificationReceiver.Drain()){
+-            if(message.source=="qq"?!p.messagesQQ:!p.messagesWeChat)continue;
++            if(message.source=="qq"?!p.messagesQQ:message.source=="wechat"?!p.messagesWeChat:!p.messagesTelegram)continue;
+             const auto source=message.source;
+             diag::Log("island-notifications","received source="+source);
+-            if(message.title.empty())message.title=source=="qq"?(english?L"QQ notification":L"QQ 通知"):(english?L"WeChat alert":L"微信提醒");
+-            if(message.body.empty())message.body=source=="qq"?(receiverState.qq=="attention"?(english?L"QQ needs your attention. Click to open.":L"QQ 请求你的注意，轻点打开应用"):(english?L"New notification. Click to open QQ.":L"有新通知，轻点打开 QQ")):(english?L"WeChat needs your attention. Click to open.":L"微信请求你的注意，轻点打开应用");
++            if(message.title.empty())message.title=source=="qq"?(english?L"QQ notification":L"QQ 通知"):source=="wechat"?(english?L"WeChat alert":L"微信提醒"):(english?L"Telegram alert":L"Telegram 提醒");
++            if(message.body.empty())message.body=source=="qq"?(receiverState.qq=="attention"?(english?L"QQ needs your attention. Click to open.":L"QQ 请求你的注意，轻点打开应用"):(english?L"New notification. Click to open QQ.":L"有新通知，轻点打开 QQ")):source=="wechat"?(english?L"WeChat needs your attention. Click to open.":L"微信请求你的注意，轻点打开应用"):(english?L"Telegram needs your attention. Click to open.":L"Telegram 请求你的注意，轻点打开应用");
+             QueueNotification({std::move(message.id),std::move(message.title),std::move(message.body),[this,source]{notificationReceiver.OpenApp(source);},source,source});
+         }
+         const auto now=Now();
+diff --git a/native-rebuild/apps/shell/island_notification_preferences.cpp b/native-rebuild/apps/shell/island_notification_preferences.cpp
+index 10ceb70..5ca1aef 100644
+--- a/native-rebuild/apps/shell/island_notification_preferences.cpp
++++ b/native-rebuild/apps/shell/island_notification_preferences.cpp
+@@ -16,7 +16,8 @@ constexpr std::array Flags{
+     Flag{"weatherSevere", &Preferences::weatherSevere},
+     Flag{"weatherRain", &Preferences::weatherRain}, Flag{"weatherTemperatureDrop", &Preferences::weatherTemperatureDrop},
+     Flag{"messagesQQ", &Preferences::messagesQQ},
+-    Flag{"messagesWeChat", &Preferences::messagesWeChat}, Flag{"messagePreview", &Preferences::messagePreview},
++    Flag{"messagesWeChat", &Preferences::messagesWeChat}, Flag{"messagesTelegram", &Preferences::messagesTelegram},
++    Flag{"messagePreview", &Preferences::messagePreview},
+     Flag{"updateEnabled", &Preferences::updateEnabled}};
+ struct Number { const char* key; int Preferences::* member; int minimum, maximum; };
+ constexpr std::array Numbers{
+@@ -61,9 +62,13 @@ bool Set(Preferences& next, const std::string& key, const Json& value) {
+ bool DecodeCurrent(const Json& json, Preferences& result) {
+     if (!json.is_object()) return false;
+     const bool legacy = !json.contains("updateEnabled");
+-    if (json.size() != Flags.size() + Numbers.size() + (legacy ? 2 : 3)) return false;
++    const bool noTelegram = !json.contains("messagesTelegram");
++    const std::size_t omitted = (legacy ? 1 : 0) + (noTelegram ? 1 : 0);
++    if (json.size() != Flags.size() + Numbers.size() + 3 - omitted) return false;
+     for (const auto& field : Flags)
+-        if (!json.contains(field.key) && !(legacy && field.member == &Preferences::updateEnabled)) return false;
++        if (!json.contains(field.key) &&
++            !(legacy && field.member == &Preferences::updateEnabled) &&
++            !(noTelegram && field.member == &Preferences::messagesTelegram)) return false;
+     for (const auto& field : Numbers) if (!json.contains(field.key)) return false;
+     if (!json.contains("sleepTime") || !json.contains("offWorkTime") || !json.contains("offWorkStyle")) return false;
+     Preferences next;
+@@ -89,7 +94,7 @@ bool Decode(const Json& json, Preferences& result) {
+         next.waterEnabled = next.standEnabled = next.sleepEnabled = next.offWorkEnabled = false;
+     if (!json["weatherEnabled"].get<bool>())
+         next.weatherSevere = next.weatherRain = next.weatherTemperatureDrop = false;
+-    if (!json["messagesEnabled"].get<bool>()) next.messagesQQ = next.messagesWeChat = false;
++    if (!json["messagesEnabled"].get<bool>()) next.messagesQQ = next.messagesWeChat = next.messagesTelegram = false;
+     result = std::move(next); return true;
+ }
+ bool VersionOne(const Json& value) { return value.is_number_integer() && value == 1; }
+diff --git a/native-rebuild/apps/shell/island_notification_preferences.h b/native-rebuild/apps/shell/island_notification_preferences.h
+index 9b7791a..3875862 100644
+--- a/native-rebuild/apps/shell/island_notification_preferences.h
++++ b/native-rebuild/apps/shell/island_notification_preferences.h
+@@ -24,6 +24,7 @@ struct IslandNotificationSettings {
+     int temperatureDropDegrees = 5;
+     bool messagesQQ = false;
+     bool messagesWeChat = false;
++    bool messagesTelegram = false;
+     bool messagePreview = false;
+     bool updateEnabled = true;
+ };
+diff --git a/native-rebuild/platform/windows/dynamic_island/notification_icon.cpp b/native-rebuild/platform/windows/dynamic_island/notification_icon.cpp
+index e3ef9dc..585c813 100644
+--- a/native-rebuild/platform/windows/dynamic_island/notification_icon.cpp
++++ b/native-rebuild/platform/windows/dynamic_island/notification_icon.cpp
+@@ -13,7 +13,7 @@ namespace lume::platform::windows {
+ namespace {
+ using Microsoft::WRL::ComPtr;
+ constexpr std::array<std::string_view, NotificationIconCache::Capacity> Keys{
+-    "qq", "wechat", "water", "stand", "sleep", "severe", "rain", "temperature", "preview", "off-work", "off-work-squidward"};
++    "qq", "wechat", "telegram", "water", "stand", "sleep", "severe", "rain", "temperature", "preview", "off-work", "off-work-squidward"};
+ constexpr std::size_t MaxFileBytes = 512 * 1024;
+ constexpr UINT MaxDimension = 256;
+ 
+diff --git a/native-rebuild/platform/windows/dynamic_island/notification_icon.h b/native-rebuild/platform/windows/dynamic_island/notification_icon.h
+index d43d13d..2c4bc2c 100644
+--- a/native-rebuild/platform/windows/dynamic_island/notification_icon.h
++++ b/native-rebuild/platform/windows/dynamic_island/notification_icon.h
+@@ -10,7 +10,7 @@ namespace lume::platform::windows {
+ // rendering and repeated arrivals never retry disk I/O for the same key.
+ class NotificationIconCache final {
+ public:
+-    static constexpr std::size_t Capacity = 11;
++    static constexpr std::size_t Capacity = 12;
+     std::shared_ptr<const WidgetBitmap> Load(std::string_view key);
+     void Clear();
+ private:
+diff --git a/native-rebuild/platform/windows/dynamic_island/notification_receiver.cpp b/native-rebuild/platform/windows/dynamic_island/notification_receiver.cpp
+index 407ec3a..038b53f 100644
+--- a/native-rebuild/platform/windows/dynamic_island/notification_receiver.cpp
++++ b/native-rebuild/platform/windows/dynamic_island/notification_receiver.cpp
+@@ -31,7 +31,7 @@ using Access = UserNotificationListenerAccessStatus;
+ constexpr std::size_t MaxPending = 16, MaxBaseline = 1024;
+ constexpr UINT WakeMessage = WM_APP + 0x361;
+ bool Same(const NotificationReceiverOptions& a, const NotificationReceiverOptions& b) {
+-    return a.enabled == b.enabled && a.qq == b.qq && a.wechat == b.wechat && a.preview == b.preview;
++    return a.enabled == b.enabled && a.qq == b.qq && a.wechat == b.wechat && a.telegram == b.telegram && a.preview == b.preview;
+ }
+ bool PackageIdentity() {
+     UINT32 length = 0;
+@@ -57,6 +57,7 @@ bool ApplicationWindow(HWND window, std::string_view source) {
+     if (!IsWindow(window) || GetAncestor(window, GA_ROOT) != window) return false;
+     const auto path = Executable(window);
+     if (source == "wechat") return IsWeChatExecutablePath(path);
++    if (source == "telegram") return IsTelegramExecutablePath(path);
+     return source == "qq" && IsQQExecutablePath(path);
+ }
+ struct ShellProperty {
+@@ -137,6 +138,12 @@ bool IsWeChatExecutablePath(std::wstring_view path) {
+     const auto name = Lower(path.substr(slash == std::wstring_view::npos ? 0 : slash + 1));
+     return name == L"wechat.exe" || name == L"weixin.exe";
+ }
++bool IsTelegramExecutablePath(std::wstring_view path) {
++    if (path.empty() || path.size() > 32767) return false;
++    const auto slash = path.find_last_of(L"\\/");
++    const auto name = Lower(path.substr(slash == std::wstring_view::npos ? 0 : slash + 1));
++    return name == L"telegram.exe";
++}
+ bool MatchesInstalledNotificationApp(std::string_view source, std::wstring_view identity, std::wstring_view target) {
+     // A desktop shortcut has an absolute local executable target. Accept a
+     // DOS path and reject notification URLs, arguments and remote shares.
+@@ -146,6 +153,7 @@ bool MatchesInstalledNotificationApp(std::string_view source, std::wstring_view
+         target.find(L'\0') != std::wstring_view::npos || identity.find(L'\0') != std::wstring_view::npos)
+         return false;
+     if (source == "qq") return IsQQNotificationSource(identity) && IsQQExecutablePath(target);
++    if (source == "telegram") return IsTelegramExecutablePath(target) && Lower(identity) == Lower(target);
+     return source == "wechat" && IsWeChatExecutablePath(target) && Lower(identity) == Lower(target);
+ }
+ QQNotificationChannel SelectQQNotificationChannel(bool enabled, bool /*packaged*/,
+@@ -198,7 +206,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
+     bool done = false;
+     bool qqAttention = false, qqDenied = false, qqAccessAllowed = false;
+     UINT shellMessage = 0;
+-    ULONGLONG lastWechat = 0, lastQQ = 0;
++    ULONGLONG lastWechat = 0, lastTelegram = 0, lastQQ = 0;
+     std::deque<std::string> failures;
+ 
+     void Failure(const char* stage, HRESULT code) {
+@@ -240,17 +248,20 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
+         { std::lock_guard lock(mutex); current = options; allowQQ = qqAttention; }
+         if (!current.enabled) return;
+         const bool qq = current.qq && allowQQ && ApplicationWindow(window, "qq");
+-        if (!qq && (!current.wechat || !ApplicationWindow(window, "wechat"))) return;
++        const bool wechat = !qq && current.wechat && ApplicationWindow(window, "wechat");
++        const bool telegram = !qq && !wechat && current.telegram && ApplicationWindow(window, "telegram");
++        if (!qq && !wechat && !telegram) return;
+         // An attention event means only that the app requested attention. It
+         // is not a message count and provides no access to chat text. QQ uses
+         // this only when the system channel is unavailable, never after denial.
+         const auto now = GetTickCount64();
+         std::lock_guard lock(mutex);
+-        if (stopped || !options.enabled || (qq ? !options.qq || !qqAttention : !options.wechat)) return;
+-        auto& last = qq ? lastQQ : lastWechat;
++        if (stopped || !options.enabled ||
++            (qq ? (!options.qq || !qqAttention) : wechat ? !options.wechat : !options.telegram)) return;
++        auto& last = qq ? lastQQ : (wechat ? lastWechat : lastTelegram);
+         if (last && now - last < 30000) return;
+         last = now;
+-        const auto source = qq ? "qq" : "wechat";
++        const auto source = qq ? "qq" : (wechat ? "wechat" : "telegram");
+         Queue({source, std::string(source) + ":attention:" + std::to_string(now), {}, {}});
+     }
+     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+@@ -436,7 +447,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
+             NotificationReceiverOptions current; std::uint64_t expected; std::int64_t listenSince;
+             {
+                 std::unique_lock lock(mutex);
+-                if (!options.enabled || (!options.qq && !options.wechat)) {
++                if (!options.enabled || (!options.qq && !options.wechat && !options.telegram)) {
+                     // Tear down before sleeping as well as after a pump. A
+                     // disable can arrive between the last pump and this lock.
+                     lock.unlock();
+@@ -444,7 +455,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
+                     if (subscribed) { try { listener.NotificationChanged(subscription); } catch (...) {} subscribed = false; }
+                     listener = nullptr; deduplicator.Reset(winrt::clock::now().time_since_epoch().count());
+                     lock.lock();
+-                    wake.wait(lock, [this] { return stopped || (options.enabled && (options.qq || options.wechat)); });
++                    wake.wait(lock, [this] { return stopped || (options.enabled && (options.qq || options.wechat || options.telegram)); });
+                 }
+                 if (stopped) break;
+                 current = options; expected = generation; listenSince = listeningSince;
+@@ -452,7 +463,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
+             if (observed != expected) {
+                 if (subscribed) { try { listener.NotificationChanged(subscription); } catch (...) {} subscribed = false; }
+                 deduplicator.Reset(listenSince);
+-                nextRead = 0; nextAttentionAttempt = 0; observed = expected; lastWechat = lastQQ = 0;
++                nextRead = 0; nextAttentionAttempt = 0; observed = expected; lastWechat = lastTelegram = lastQQ = 0;
+                 eventsUnavailable = false;
+                 failures.clear();
+             }
+@@ -559,7 +570,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
+                 }
+                 }
+             }
+-            const bool attentionWanted = current.wechat || channel == QQNotificationChannel::Attention;
++            const bool attentionWanted = current.wechat || current.telegram || channel == QQNotificationChannel::Attention;
+             if (attentionWanted) {
+                 if (!attentionWindow && GetTickCount64() >= nextAttentionAttempt) {
+                     nextAttentionAttempt = GetTickCount64() + 30000;
+@@ -575,6 +586,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
+                     state.qqRealtime = channel == QQNotificationChannel::System && subscribed && qqAccessAllowed;
+                     qqAttention = channel == QQNotificationChannel::Attention;
+                     if (current.wechat) state.wechat = attentionWindow ? "listening" : "error";
++                    if (current.telegram) state.telegram = attentionWindow ? "listening" : "error";
+                     if (state.qq != "requesting") {
+                         switch (channel) {
+                         case QQNotificationChannel::Disabled: state.qq = "disabled"; break;
+@@ -600,7 +612,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
+             }
+             // Disabling must destroy listeners before going back to idle.
+             bool inactive;
+-            { std::lock_guard lock(mutex); inactive = !options.enabled || (!options.qq && !options.wechat); }
++            { std::lock_guard lock(mutex); inactive = !options.enabled || (!options.qq && !options.wechat && !options.telegram); }
+             if (inactive) {
+                 if (attentionWindow) { DeregisterShellHookWindow(attentionWindow); DestroyWindow(attentionWindow); attentionWindow = nullptr; }
+                 if (subscribed) { try { listener.NotificationChanged(subscription); } catch (...) {} subscribed = false; }
+@@ -628,6 +640,7 @@ void IslandNotificationReceiver::Configure(NotificationReceiverOptions next) {
+         impl_->state.qqRealtime = false; impl_->qqAccessAllowed = false;
+         impl_->state.qq = !next.enabled || !next.qq ? "disabled" : "access-required";
+         impl_->state.wechat = !next.enabled || !next.wechat ? "disabled" : "starting";
++        impl_->state.telegram = !next.enabled || !next.telegram ? "disabled" : "starting";
+     }
+     impl_->Wake();
+ }
+@@ -657,12 +670,13 @@ std::vector<ReceivedIslandNotification> IslandNotificationReceiver::Drain() {
+     return result;
+ }
+ bool IslandNotificationReceiver::OpenApp(std::string_view source, NotificationOpenOrigin origin) {
+-    if (source != "qq" && source != "wechat") return false;
++    if (source != "qq" && source != "wechat" && source != "telegram") return false;
+     {
+         std::lock_guard lock(impl_->mutex);
+         if (impl_->stopped) return false;
+         if (origin == NotificationOpenOrigin::Popup &&
+-            (!impl_->options.enabled || (source == "qq" ? !impl_->options.qq : !impl_->options.wechat))) return false;
++            (!impl_->options.enabled ||
++             (source == "qq" ? !impl_->options.qq : source == "wechat" ? !impl_->options.wechat : !impl_->options.telegram))) return false;
+     }
+     struct Search { std::string_view source; HWND window = nullptr; } search{source};
+     EnumWindows([](HWND window, LPARAM data) -> BOOL {
+diff --git a/native-rebuild/platform/windows/dynamic_island/notification_receiver.h b/native-rebuild/platform/windows/dynamic_island/notification_receiver.h
+index 7bc9dcb..55f1b25 100644
+--- a/native-rebuild/platform/windows/dynamic_island/notification_receiver.h
++++ b/native-rebuild/platform/windows/dynamic_island/notification_receiver.h
+@@ -12,14 +12,14 @@
+ 
+ namespace lume::platform::windows {
+ struct NotificationReceiverOptions {
+-    bool enabled = false, qq = false, wechat = false, preview = false;
++    bool enabled = false, qq = false, wechat = false, telegram = false, preview = false;
+ };
+ struct NotificationReceiverState {
+     // QQ: disabled, package-required, access-required, requesting, denied,
+     // connected, attention or error. attention is a content-free Shell fallback
+     // when notification access or source metadata is unavailable. WeChat:
+     // disabled, starting, listening or error.
+-    std::string qq = "disabled", wechat = "disabled";
++    std::string qq = "disabled", wechat = "disabled", telegram = "disabled";
+     bool qqRealtime = false;
+ };
+ struct ReceivedIslandNotification {
+@@ -31,6 +31,7 @@ struct ReceivedIslandNotification {
+ bool IsQQNotificationSource(std::wstring_view appUserModelId);
+ bool IsQQExecutablePath(std::wstring_view path);
+ bool IsWeChatExecutablePath(std::wstring_view path);
++bool IsTelegramExecutablePath(std::wstring_view path);
+ bool MatchesInstalledNotificationApp(std::string_view source, std::wstring_view identity, std::wstring_view target);
+ enum class QQNotificationAccess { Unspecified, Allowed, Denied, Unavailable };
+ enum class QQNotificationChannel { Disabled, System, Attention, AccessRequired, Denied, Unavailable };
+diff --git a/native-rebuild/ui/assets/notifications/telegram.png b/native-rebuild/ui/assets/notifications/telegram.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa86e5779f910310415264f7704905ffdb1540fd
+GIT binary patch
+literal 16955
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/native-rebuild/ui/island-notifications-protocol.js b/native-rebuild/ui/island-notifications-protocol.js
+index cf54969..b922280 100644
+--- a/native-rebuild/ui/island-notifications-protocol.js
++++ b/native-rebuild/ui/island-notifications-protocol.js
+@@ -3,7 +3,7 @@ export const defaultIslandNotificationPreferences=()=>({
+   standEnabled:false,standIntervalMinutes:60,sleepEnabled:false,sleepTime:'23:30',sleepLeadMinutes:30,
+   offWorkEnabled:false,offWorkTime:'18:00',offWorkStyle:'default',
+   weatherSevere:false,weatherRain:false,weatherTemperatureDrop:false,temperatureDropDegrees:5,
+-  messagesQQ:false,messagesWeChat:false,messagePreview:false,
++  messagesQQ:false,messagesWeChat:false,messagesTelegram:false,messagePreview:false,
+   updateEnabled:true,
+ });
+ const defaults=defaultIslandNotificationPreferences();
+@@ -22,10 +22,11 @@ export function validIslandNotificationCommand(action,fields={}){
+ }
+ export function normalizeIslandNotificationPreferences(value){
+   const keys=Object.keys(defaults),masters=['careEnabled','weatherEnabled','messagesEnabled'];
+-  const prior=keys.filter(key=>key!=='updateEnabled');
++  const priorWithUpdate=keys.filter(key=>key!=='messagesTelegram');
++  const prior=priorWithUpdate.filter(key=>key!=='updateEnabled');
+   const legacy=[...prior.filter(key=>key!=='offWorkStyle'),...masters];
+   const older=legacy.filter(key=>key!=='offWorkEnabled'&&key!=='offWorkTime');
+-  const current=exact(value,keys)||exact(value,prior);
++  const current=exact(value,keys)||exact(value,priorWithUpdate)||exact(value,prior);
+   if(!current&&!exact(value,legacy)&&!exact(value,older))return null;
+   if(!Object.entries(value).every(([key,entry])=>masters.includes(key)?typeof entry==='boolean':validIslandNotificationValue(key,entry)))return null;
+   const normalized={...defaults};
+@@ -33,7 +34,7 @@ export function normalizeIslandNotificationPreferences(value){
+   if(!current){
+     if(!value.careEnabled)for(const key of ['waterEnabled','standEnabled','sleepEnabled','offWorkEnabled'])normalized[key]=false;
+     if(!value.weatherEnabled)for(const key of ['weatherSevere','weatherRain','weatherTemperatureDrop'])normalized[key]=false;
+-    if(!value.messagesEnabled)normalized.messagesQQ=normalized.messagesWeChat=false;
++    if(!value.messagesEnabled)normalized.messagesQQ=normalized.messagesWeChat=normalized.messagesTelegram=false;
+   }
+   return normalized;
+ }
+@@ -44,16 +45,18 @@ export function validIslandNotificationState(m){
+   // Current native hosts report the QQ subscription mode. Older hosts omit it.
+   // Keep both exact schemas, so an added unknown field is still rejected.
+   const realtime=!!runtime&&Object.hasOwn(runtime,'qqRealtime');
+-  const runtimeKeys=['islandEnabled','care','weather','qq','wechat'];
++  const runtimeKeys=['islandEnabled','care','weather','qq','wechat','telegram'];
+   const runtimeValid=runtime===undefined||exact(runtime,realtime?[...runtimeKeys,'qqRealtime']:runtimeKeys)&&
+     typeof runtime.islandEnabled==='boolean'&&['off','active','island-off'].includes(runtime.care)&&
+     ['off','active','waiting','island-off'].includes(runtime.weather)&&
+     ['disabled','package-required','access-required','denied','requesting','connected','attention','error'].includes(runtime.qq)&&
+     ['disabled','starting','listening','error'].includes(runtime.wechat)&&
++    ['disabled','starting','listening','error'].includes(runtime.telegram)&&
+     (!realtime||typeof runtime.qqRealtime==='boolean'&&(!runtime.qqRealtime||
+       runtime.islandEnabled&&preferences?.messagesQQ))&&
+     (!['connected','attention'].includes(runtime.qq)||runtime.islandEnabled&&preferences?.messagesQQ)&&
+-    (runtime.wechat!=='listening'||runtime.islandEnabled&&preferences?.messagesWeChat);
++    (runtime.wechat!=='listening'||runtime.islandEnabled&&preferences?.messagesWeChat)&&
++    (runtime.telegram!=='listening'||runtime.islandEnabled&&preferences?.messagesTelegram);
+   return !!m&&exact(m,runtime===undefined?keys:[...keys,'runtime'])&&runtimeValid&&
+     m.version===1&&m.type==='island-notifications-state'&&
+     !!preferences&&
+@@ -61,7 +64,7 @@ export function validIslandNotificationState(m){
+     ['snapshot','applied'].includes(m.result)&&typeof m.saved==='boolean'&&['','load','save','invalid'].includes(m.error)&&
+     ['not-connected','ready'].includes(m.availability)&&typeof m.receiving==='boolean'&&
+     (runtime===undefined?m.availability==='not-connected'&&!m.receiving:
+-      m.receiving===(runtime.islandEnabled&&(['connected','attention'].includes(runtime.qq)&&preferences.messagesQQ||runtime.wechat==='listening'&&preferences.messagesWeChat))&&
++      m.receiving===(runtime.islandEnabled&&(['connected','attention'].includes(runtime.qq)&&preferences.messagesQQ||runtime.wechat==='listening'&&preferences.messagesWeChat||runtime.telegram==='listening'&&preferences.messagesTelegram))&&
+       m.availability===(m.receiving?'ready':'not-connected'))&&
+     (!m.saved||(m.result==='applied'&&!m.error&&m.loaded==='loaded'));
+ }
+diff --git a/native-rebuild/ui/island-notifications.js b/native-rebuild/ui/island-notifications.js
+index 0b8880b..e7c71d4 100644
+--- a/native-rebuild/ui/island-notifications.js
++++ b/native-rebuild/ui/island-notifications.js
+@@ -70,9 +70,9 @@ function connection(state){
+   const p=preferenceOf(state),r=state.islandNotifications?.runtime;
+   if(!r)return {tag:t('待接入','Not connected'),text:t('等待桌面宿主提供通知状态。','Waiting for notification status from the desktop host.')};
+   if(!r.islandEnabled)return {tag:t('已暂停','Paused'),text:t('开启灵动岛后，再接收已选择的消息提醒。','Turn on the island to receive alerts from the selected apps.')};
+-  if(!p.messagesQQ&&!p.messagesWeChat)return {tag:t('选择应用','Choose an app'),text:t('选择 QQ 或微信后开始接入。','Select QQ or WeChat to connect alerts.')};
++  if(!p.messagesQQ&&!p.messagesWeChat&&!p.messagesTelegram)return {tag:t('选择应用','Choose an app'),text:t('选择 QQ、微信或 Telegram 后开始接入。','Select QQ, WeChat, or Telegram to connect alerts.')};
+   if(p.messagesQQ&&r.qq==='attention'&&p.messagesWeChat&&r.wechat==='error')return {tag:t('部分已开启','Partly connected'),text:t('QQ 注意提醒已开启；微信暂时连接失败，稍后会自动重试。','QQ attention alerts are on. WeChat could not connect and will retry automatically.')};
+-  if(!p.messagesQQ&&r.wechat==='starting')return {tag:t('正在连接','Connecting'),text:t('正在连接微信任务栏注意提示。','Connecting to WeChat taskbar attention alerts.')};
++  if(!p.messagesQQ&&((p.messagesWeChat&&r.wechat==='starting')||(p.messagesTelegram&&r.telegram==='starting')))return {tag:t('正在连接','Connecting'),text:t('正在连接应用任务栏注意提示。','Connecting to app taskbar attention alerts.')};
+   if(p.messagesQQ){
+     if(r.qq==='package-required')return {tag:t('QQ 通知暂不可用','QQ unavailable'),text:t('Windows 通知与应用提醒暂不可用，请稍后重试。','Windows notifications and app attention alerts are unavailable. Please try again later.')};
+     if(r.qq==='access-required'||r.qq==='requesting')return {tag:t('正在连接','Connecting'),text:t('正在连接 QQ 应用提醒。','Connecting to QQ app alerts.')};
+@@ -81,7 +81,8 @@ function connection(state){
+     if(r.qq==='attention')return {tag:t('仅应用提醒','App alerts only'),text:p.messagesWeChat&&r.wechat==='listening'?t('QQ 或微信有新提醒时显示在灵动岛上，不显示消息摘要。','QQ and WeChat alerts appear on the island without message previews.'):t('QQ 有新提醒时显示在灵动岛上，不显示消息摘要。','QQ alerts appear on the island without message previews.')};
+   }
+   if(p.messagesWeChat&&r.wechat==='error')return {tag:t('微信暂不可用','WeChat unavailable'),text:t('暂时无法订阅微信的任务栏注意提示。','WeChat taskbar attention alerts could not be subscribed to.')};
+-  return {tag:t('接收已开启','Listening'),text:p.messagesQQ&&p.messagesWeChat?t('QQ 接收系统通知；微信仅提示应用有新提醒。','QQ uses Windows notifications; WeChat signals that the app needs attention.'):p.messagesQQ?t('接收 QQ 发送到 Windows 的通知。','Receiving notifications that QQ submits to Windows.'):t('接收微信任务栏注意提示，不读取聊天正文。','Listening for WeChat taskbar attention alerts without reading chat content.')};
++  if(p.messagesTelegram&&r.telegram==='error')return {tag:t('Telegram 暂不可用','Telegram unavailable'),text:t('暂时无法订阅 Telegram 的任务栏注意提示。','Telegram taskbar attention alerts could not be subscribed to.')};
++  return {tag:t('接收已开启','Listening'),text:p.messagesQQ&&(p.messagesWeChat||p.messagesTelegram)?t('QQ 接收系统通知；其他已选应用仅提示有新提醒。','QQ uses Windows notifications; other selected apps signal attention alerts.'):p.messagesQQ?t('接收 QQ 发送到 Windows 的通知。','Receiving notifications that QQ submits to Windows.'):t('接收已选应用的任务栏注意提示，不读取聊天正文。','Listening for taskbar attention alerts without reading chat content.')};
+ }
+ function syncConnection(page,state){
+   const info=connection(state),r=state.islandNotifications?.runtime,p=preferenceOf(state);
+@@ -126,6 +127,7 @@ export function islandNotificationsPage(state){
+     row({id:'update',key:'updateEnabled',label:t('Lume 更新提醒','Lume update reminders'),p,disabled}),
+     row({id:'qq',key:'messagesQQ',label:t('QQ 通知','QQ notifications'),hint:t('接收 QQ 的系统通知或注意提示','QQ system notifications or attention alerts'),group:'messages',p,disabled}),
+     row({id:'wechat',key:'messagesWeChat',label:t('微信提醒','WeChat alerts'),hint:t('仅提示应用有新提醒，不读取聊天正文','App attention alerts without reading chat content'),group:'messages',p,disabled}),
++    row({id:'telegram',key:'messagesTelegram',label:t('Telegram 提醒','Telegram alerts'),hint:t('仅提示应用有新提醒，不读取聊天正文','App attention alerts without reading chat content'),group:'messages',p,disabled}),
+     row({id:'preview',key:'messagePreview',label:t('显示消息摘要','Show message preview'),hint:t('仅对支持内容预览的通知生效，默认关闭','For notifications that support previews; off by default'),group:'messages',p,disabled}),
+     '<div class="in-connection"><span class="in-connection__symbol">'+icons.bell+'</span><div><div class="in-connection__heading"><span>'+t('消息状态','Message status')+'</span><span class="in-state-tag" data-island-notification-connection-tag>'+h(connection(state).tag)+'</span></div><p data-island-notification-connection-text>'+h(connection(state).text)+'</p></div></div></div>',
+     '<div class="in-preview" aria-label="'+t('通知样式示例','Notification appearance example')+'"><div class="in-preview__label"><span>'+t('在灵动岛上','On your island')+'</span><span>'+t('样式预览','Appearance preview')+'</span></div><div class="in-preview__stage"><div class="in-preview__pill"><span class="in-preview__app">'+icons.bell+'</span><div><strong>'+t('有一条新消息','You have a new message')+'</strong><span>'+t('轻点打开对应应用','Open the app with a click')+'</span></div><span class="in-preview__dot"></span></div></div></div></section>',

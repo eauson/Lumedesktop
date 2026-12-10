@@ -55,6 +55,7 @@ constexpr HistorySourceName HistorySources[] = {
     {"temperature", L"降温", L"Temperature drop"},
     {"qq", L"QQ 通知", L"QQ"},
     {"wechat", L"微信提醒", L"WeChat"},
+    {"telegram", L"Telegram 提醒", L"Telegram"},
 };
 const HistorySourceName* FindHistorySource(std::string_view kind) {
     const auto found = std::find_if(std::begin(HistorySources), std::end(HistorySources),
@@ -271,7 +272,7 @@ struct DynamicIslandSession::Impl {
         const auto found = FindHistoryEntry(id);
         if (found == reminderHistory.end()) return false;
         const auto kind = found->kind;
-        if (kind == "qq" || kind == "wechat") return notificationReceiver.OpenApp(kind, NotificationOpenOrigin::History);
+        if (kind == "qq" || kind == "wechat" || kind == "telegram") return notificationReceiver.OpenApp(kind, NotificationOpenOrigin::History);
         if (kind == "todo" && !found->taskId.empty() && options.todos.openTask) {
             const auto taskId = found->taskId;
             options.todos.openTask(taskId);
@@ -334,7 +335,7 @@ struct DynamicIslandSession::Impl {
         };
     }
     bool PresentNotification(IslandNotification notice) {
-        const auto body = notice.icon == "qq" || notice.icon == "wechat" ? std::wstring_view{} : std::wstring_view{notice.body};
+        const auto body = notice.icon == "qq" || notice.icon == "wechat" || notice.icon == "telegram" ? std::wstring_view{} : std::wstring_view{notice.body};
         notice.shown = RecordWhenShown(notice.icon, notice.title, body);
         bool accepted = false;
         EachWindow([&](auto& target) { accepted = target.ShowNotification(notice) || accepted; });
@@ -588,13 +589,13 @@ struct DynamicIslandSession::Impl {
         const bool weather=p.weatherSevere||p.weatherRain||p.weatherTemperatureDrop;
         return {{"islandEnabled",notificationsEnabled},{"care",!care?"off":notificationsEnabled?"active":"island-off"},
             {"weather",!weather?"off":!notificationsEnabled?"island-off":context.weather.available&&!context.weather.failed&&context.weatherAgeMs<=IslandReminderScheduler::MaxWeatherAgeMillis?"active":"waiting"},
-            {"qq",receiver.qq},{"wechat",receiver.wechat},{"qqRealtime",notificationsEnabled&&receiver.qqRealtime}};
+            {"qq",receiver.qq},{"wechat",receiver.wechat},{"telegram",receiver.telegram},{"qqRealtime",notificationsEnabled&&receiver.qqRealtime}};
     }
     std::wstring NotificationsState(std::wstring_view base={}) const {
         const auto text=base.empty()?notificationPreferences.State():std::wstring(base);
         auto state=nlohmann::json::parse(text);const auto runtime=NotificationRuntime();
         const auto& p=notificationPreferences.Snapshot();
-        const bool receiving=notificationsEnabled&&((p.messagesQQ&&(runtime["qq"]=="connected"||runtime["qq"]=="attention"))||(p.messagesWeChat&&runtime["wechat"]=="listening"));
+        const bool receiving=notificationsEnabled&&((p.messagesQQ&&(runtime["qq"]=="connected"||runtime["qq"]=="attention"))||(p.messagesWeChat&&runtime["wechat"]=="listening")||(p.messagesTelegram&&runtime["telegram"]=="listening"));
         state["runtime"]=runtime;state["receiving"]=receiving;state["availability"]=receiving?"ready":"not-connected";
         const auto encoded=state.dump(-1,' ',true);return {encoded.begin(),encoded.end()};
     }
@@ -728,7 +729,7 @@ struct DynamicIslandSession::Impl {
         if(encoded==lastNotificationRuntime)return;
         lastNotificationRuntime=encoded;
         diag::Log("island-notifications","runtime enabled="+std::string(notificationsEnabled?"true":"false")+
-            " qq="+runtime["qq"].get<std::string>()+" wechat="+runtime["wechat"].get<std::string>()+
+            " qq="+runtime["qq"].get<std::string>()+" wechat="+runtime["wechat"].get<std::string>()+" telegram="+runtime["telegram"].get<std::string>()+
             " qqMode="+(runtime["qqRealtime"].get<bool>()?std::string("events"):std::string("polling")));
         if(options.notify)options.notify(NotificationsState());
     }
@@ -789,8 +790,8 @@ struct DynamicIslandSession::Impl {
     void SyncNotifications(bool enabled,bool clear=false){
         notificationsEnabled=enabled;
         const auto& p=notificationPreferences.Snapshot();
-        SyncNotificationWake(enabled&&(p.messagesQQ||p.messagesWeChat||(p.offWorkEnabled&&p.offWorkStyle=="squidward")));
-        notificationReceiver.Configure({enabled,p.messagesQQ,p.messagesWeChat,p.messagePreview});
+        SyncNotificationWake(enabled&&(p.messagesQQ||p.messagesWeChat||p.messagesTelegram||(p.offWorkEnabled&&p.offWorkStyle=="squidward")));
+        notificationReceiver.Configure({enabled,p.messagesQQ,p.messagesWeChat,p.messagesTelegram,p.messagePreview});
         if(clear||!enabled)ClearNotifications();
         if(!enabled){auto configured=p;configured.waterEnabled=configured.standEnabled=configured.sleepEnabled=configured.offWorkEnabled=false;
             configured.weatherSevere=configured.weatherRain=configured.weatherTemperatureDrop=false;reminderScheduler.Tick(configured,NotificationContext());}
@@ -818,7 +819,8 @@ struct DynamicIslandSession::Impl {
         auto tick=NotificationContext();
         const auto receiverState=notificationReceiver.Snapshot();
         if(((lastReceiverState.qq=="connected"||lastReceiverState.qq=="attention")&&receiverState.qq!="connected"&&receiverState.qq!="attention")||
-            (lastReceiverState.wechat=="listening"&&receiverState.wechat!="listening"))ClearNotifications();
+            (lastReceiverState.wechat=="listening"&&receiverState.wechat!="listening")||
+            (lastReceiverState.telegram=="listening"&&receiverState.telegram!="listening"))ClearNotifications();
         lastReceiverState=receiverState;
         for(auto& reminder:reminderScheduler.Tick(p,tick)){
             constexpr const char* reminderIcons[]={"water","stand","sleep","severe","rain","temperature","off-work"};
@@ -835,11 +837,11 @@ struct DynamicIslandSession::Impl {
             QueueNotification(std::move(notice));
         }
         for(auto& message:notificationReceiver.Drain()){
-            if(message.source=="qq"?!p.messagesQQ:!p.messagesWeChat)continue;
+            if(message.source=="qq"?!p.messagesQQ:message.source=="wechat"?!p.messagesWeChat:!p.messagesTelegram)continue;
             const auto source=message.source;
             diag::Log("island-notifications","received source="+source);
-            if(message.title.empty())message.title=source=="qq"?(english?L"QQ notification":L"QQ 通知"):(english?L"WeChat alert":L"微信提醒");
-            if(message.body.empty())message.body=source=="qq"?(receiverState.qq=="attention"?(english?L"QQ needs your attention. Click to open.":L"QQ 请求你的注意，轻点打开应用"):(english?L"New notification. Click to open QQ.":L"有新通知，轻点打开 QQ")):(english?L"WeChat needs your attention. Click to open.":L"微信请求你的注意，轻点打开应用");
+            if(message.title.empty())message.title=source=="qq"?(english?L"QQ notification":L"QQ 通知"):source=="wechat"?(english?L"WeChat alert":L"微信提醒"):(english?L"Telegram alert":L"Telegram 提醒");
+            if(message.body.empty())message.body=source=="qq"?(receiverState.qq=="attention"?(english?L"QQ needs your attention. Click to open.":L"QQ 请求你的注意，轻点打开应用"):(english?L"New notification. Click to open QQ.":L"有新通知，轻点打开 QQ")):source=="wechat"?(english?L"WeChat needs your attention. Click to open.":L"微信请求你的注意，轻点打开应用"):(english?L"Telegram needs your attention. Click to open.":L"Telegram 请求你的注意，轻点打开应用");
             QueueNotification({std::move(message.id),std::move(message.title),std::move(message.body),[this,source]{notificationReceiver.OpenApp(source);},source,source});
         }
         const auto now=Now();

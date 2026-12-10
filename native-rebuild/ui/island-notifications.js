@@ -70,9 +70,9 @@ function connection(state){
   const p=preferenceOf(state),r=state.islandNotifications?.runtime;
   if(!r)return {tag:t('待接入','Not connected'),text:t('等待桌面宿主提供通知状态。','Waiting for notification status from the desktop host.')};
   if(!r.islandEnabled)return {tag:t('已暂停','Paused'),text:t('开启灵动岛后，再接收已选择的消息提醒。','Turn on the island to receive alerts from the selected apps.')};
-  if(!p.messagesQQ&&!p.messagesWeChat)return {tag:t('选择应用','Choose an app'),text:t('选择 QQ 或微信后开始接入。','Select QQ or WeChat to connect alerts.')};
+  if(!p.messagesQQ&&!p.messagesWeChat&&!p.messagesTelegram)return {tag:t('选择应用','Choose an app'),text:t('选择 QQ、微信或 Telegram 后开始接入。','Select QQ, WeChat, or Telegram to connect alerts.')};
   if(p.messagesQQ&&r.qq==='attention'&&p.messagesWeChat&&r.wechat==='error')return {tag:t('部分已开启','Partly connected'),text:t('QQ 注意提醒已开启；微信暂时连接失败，稍后会自动重试。','QQ attention alerts are on. WeChat could not connect and will retry automatically.')};
-  if(!p.messagesQQ&&r.wechat==='starting')return {tag:t('正在连接','Connecting'),text:t('正在连接微信任务栏注意提示。','Connecting to WeChat taskbar attention alerts.')};
+  if(!p.messagesQQ&&((p.messagesWeChat&&r.wechat==='starting')||(p.messagesTelegram&&r.telegram==='starting')))return {tag:t('正在连接','Connecting'),text:t('正在连接应用任务栏注意提示。','Connecting to app taskbar attention alerts.')};
   if(p.messagesQQ){
     if(r.qq==='package-required')return {tag:t('QQ 通知暂不可用','QQ unavailable'),text:t('Windows 通知与应用提醒暂不可用，请稍后重试。','Windows notifications and app attention alerts are unavailable. Please try again later.')};
     if(r.qq==='access-required'||r.qq==='requesting')return {tag:t('正在连接','Connecting'),text:t('正在连接 QQ 应用提醒。','Connecting to QQ app alerts.')};
@@ -81,7 +81,8 @@ function connection(state){
     if(r.qq==='attention')return {tag:t('仅应用提醒','App alerts only'),text:p.messagesWeChat&&r.wechat==='listening'?t('QQ 或微信有新提醒时显示在灵动岛上，不显示消息摘要。','QQ and WeChat alerts appear on the island without message previews.'):t('QQ 有新提醒时显示在灵动岛上，不显示消息摘要。','QQ alerts appear on the island without message previews.')};
   }
   if(p.messagesWeChat&&r.wechat==='error')return {tag:t('微信暂不可用','WeChat unavailable'),text:t('暂时无法订阅微信的任务栏注意提示。','WeChat taskbar attention alerts could not be subscribed to.')};
-  return {tag:t('接收已开启','Listening'),text:p.messagesQQ&&p.messagesWeChat?t('QQ 接收系统通知；微信仅提示应用有新提醒。','QQ uses Windows notifications; WeChat signals that the app needs attention.'):p.messagesQQ?t('接收 QQ 发送到 Windows 的通知。','Receiving notifications that QQ submits to Windows.'):t('接收微信任务栏注意提示，不读取聊天正文。','Listening for WeChat taskbar attention alerts without reading chat content.')};
+  if(p.messagesTelegram&&r.telegram==='error')return {tag:t('Telegram 暂不可用','Telegram unavailable'),text:t('暂时无法订阅 Telegram 的任务栏注意提示。','Telegram taskbar attention alerts could not be subscribed to.')};
+  return {tag:t('接收已开启','Listening'),text:p.messagesQQ&&(p.messagesWeChat||p.messagesTelegram)?t('QQ 接收系统通知；其他已选应用仅提示有新提醒。','QQ uses Windows notifications; other selected apps signal attention alerts.'):p.messagesQQ?t('接收 QQ 发送到 Windows 的通知。','Receiving notifications that QQ submits to Windows.'):t('接收已选应用的任务栏注意提示，不读取聊天正文。','Listening for taskbar attention alerts without reading chat content.')};
 }
 function syncConnection(page,state){
   const info=connection(state),r=state.islandNotifications?.runtime,p=preferenceOf(state);
@@ -126,6 +127,7 @@ export function islandNotificationsPage(state){
     row({id:'update',key:'updateEnabled',label:t('Lume 更新提醒','Lume update reminders'),p,disabled}),
     row({id:'qq',key:'messagesQQ',label:t('QQ 通知','QQ notifications'),hint:t('接收 QQ 的系统通知或注意提示','QQ system notifications or attention alerts'),group:'messages',p,disabled}),
     row({id:'wechat',key:'messagesWeChat',label:t('微信提醒','WeChat alerts'),hint:t('仅提示应用有新提醒，不读取聊天正文','App attention alerts without reading chat content'),group:'messages',p,disabled}),
+    row({id:'telegram',key:'messagesTelegram',label:t('Telegram 提醒','Telegram alerts'),hint:t('仅提示应用有新提醒，不读取聊天正文','App attention alerts without reading chat content'),group:'messages',p,disabled}),
     row({id:'preview',key:'messagePreview',label:t('显示消息摘要','Show message preview'),hint:t('仅对支持内容预览的通知生效，默认关闭','For notifications that support previews; off by default'),group:'messages',p,disabled}),
     '<div class="in-connection"><span class="in-connection__symbol">'+icons.bell+'</span><div><div class="in-connection__heading"><span>'+t('消息状态','Message status')+'</span><span class="in-state-tag" data-island-notification-connection-tag>'+h(connection(state).tag)+'</span></div><p data-island-notification-connection-text>'+h(connection(state).text)+'</p></div></div></div>',
     '<div class="in-preview" aria-label="'+t('通知样式示例','Notification appearance example')+'"><div class="in-preview__label"><span>'+t('在灵动岛上','On your island')+'</span><span>'+t('样式预览','Appearance preview')+'</span></div><div class="in-preview__stage"><div class="in-preview__pill"><span class="in-preview__app">'+icons.bell+'</span><div><strong>'+t('有一条新消息','You have a new message')+'</strong><span>'+t('轻点打开对应应用','Open the app with a click')+'</span></div><span class="in-preview__dot"></span></div></div></div></section>',

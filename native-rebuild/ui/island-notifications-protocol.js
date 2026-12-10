@@ -3,7 +3,7 @@ export const defaultIslandNotificationPreferences=()=>({
   standEnabled:false,standIntervalMinutes:60,sleepEnabled:false,sleepTime:'23:30',sleepLeadMinutes:30,
   offWorkEnabled:false,offWorkTime:'18:00',offWorkStyle:'default',
   weatherSevere:false,weatherRain:false,weatherTemperatureDrop:false,temperatureDropDegrees:5,
-  messagesQQ:false,messagesWeChat:false,messagePreview:false,
+  messagesQQ:false,messagesWeChat:false,messagesTelegram:false,messagePreview:false,
   updateEnabled:true,
 });
 const defaults=defaultIslandNotificationPreferences();
@@ -22,10 +22,11 @@ export function validIslandNotificationCommand(action,fields={}){
 }
 export function normalizeIslandNotificationPreferences(value){
   const keys=Object.keys(defaults),masters=['careEnabled','weatherEnabled','messagesEnabled'];
-  const prior=keys.filter(key=>key!=='updateEnabled');
+  const priorWithUpdate=keys.filter(key=>key!=='messagesTelegram');
+  const prior=priorWithUpdate.filter(key=>key!=='updateEnabled');
   const legacy=[...prior.filter(key=>key!=='offWorkStyle'),...masters];
   const older=legacy.filter(key=>key!=='offWorkEnabled'&&key!=='offWorkTime');
-  const current=exact(value,keys)||exact(value,prior);
+  const current=exact(value,keys)||exact(value,priorWithUpdate)||exact(value,prior);
   if(!current&&!exact(value,legacy)&&!exact(value,older))return null;
   if(!Object.entries(value).every(([key,entry])=>masters.includes(key)?typeof entry==='boolean':validIslandNotificationValue(key,entry)))return null;
   const normalized={...defaults};
@@ -33,7 +34,7 @@ export function normalizeIslandNotificationPreferences(value){
   if(!current){
     if(!value.careEnabled)for(const key of ['waterEnabled','standEnabled','sleepEnabled','offWorkEnabled'])normalized[key]=false;
     if(!value.weatherEnabled)for(const key of ['weatherSevere','weatherRain','weatherTemperatureDrop'])normalized[key]=false;
-    if(!value.messagesEnabled)normalized.messagesQQ=normalized.messagesWeChat=false;
+    if(!value.messagesEnabled)normalized.messagesQQ=normalized.messagesWeChat=normalized.messagesTelegram=false;
   }
   return normalized;
 }
@@ -44,16 +45,18 @@ export function validIslandNotificationState(m){
   // Current native hosts report the QQ subscription mode. Older hosts omit it.
   // Keep both exact schemas, so an added unknown field is still rejected.
   const realtime=!!runtime&&Object.hasOwn(runtime,'qqRealtime');
-  const runtimeKeys=['islandEnabled','care','weather','qq','wechat'];
+  const runtimeKeys=['islandEnabled','care','weather','qq','wechat','telegram'];
   const runtimeValid=runtime===undefined||exact(runtime,realtime?[...runtimeKeys,'qqRealtime']:runtimeKeys)&&
     typeof runtime.islandEnabled==='boolean'&&['off','active','island-off'].includes(runtime.care)&&
     ['off','active','waiting','island-off'].includes(runtime.weather)&&
     ['disabled','package-required','access-required','denied','requesting','connected','attention','error'].includes(runtime.qq)&&
     ['disabled','starting','listening','error'].includes(runtime.wechat)&&
+    ['disabled','starting','listening','error'].includes(runtime.telegram)&&
     (!realtime||typeof runtime.qqRealtime==='boolean'&&(!runtime.qqRealtime||
       runtime.islandEnabled&&preferences?.messagesQQ))&&
     (!['connected','attention'].includes(runtime.qq)||runtime.islandEnabled&&preferences?.messagesQQ)&&
-    (runtime.wechat!=='listening'||runtime.islandEnabled&&preferences?.messagesWeChat);
+    (runtime.wechat!=='listening'||runtime.islandEnabled&&preferences?.messagesWeChat)&&
+    (runtime.telegram!=='listening'||runtime.islandEnabled&&preferences?.messagesTelegram);
   return !!m&&exact(m,runtime===undefined?keys:[...keys,'runtime'])&&runtimeValid&&
     m.version===1&&m.type==='island-notifications-state'&&
     !!preferences&&
@@ -61,7 +64,7 @@ export function validIslandNotificationState(m){
     ['snapshot','applied'].includes(m.result)&&typeof m.saved==='boolean'&&['','load','save','invalid'].includes(m.error)&&
     ['not-connected','ready'].includes(m.availability)&&typeof m.receiving==='boolean'&&
     (runtime===undefined?m.availability==='not-connected'&&!m.receiving:
-      m.receiving===(runtime.islandEnabled&&(['connected','attention'].includes(runtime.qq)&&preferences.messagesQQ||runtime.wechat==='listening'&&preferences.messagesWeChat))&&
+      m.receiving===(runtime.islandEnabled&&(['connected','attention'].includes(runtime.qq)&&preferences.messagesQQ||runtime.wechat==='listening'&&preferences.messagesWeChat||runtime.telegram==='listening'&&preferences.messagesTelegram))&&
       m.availability===(m.receiving?'ready':'not-connected'))&&
     (!m.saved||(m.result==='applied'&&!m.error&&m.loaded==='loaded'));
 }

@@ -31,7 +31,7 @@ using Access = UserNotificationListenerAccessStatus;
 constexpr std::size_t MaxPending = 16, MaxBaseline = 1024;
 constexpr UINT WakeMessage = WM_APP + 0x361;
 bool Same(const NotificationReceiverOptions& a, const NotificationReceiverOptions& b) {
-    return a.enabled == b.enabled && a.qq == b.qq && a.wechat == b.wechat && a.preview == b.preview;
+    return a.enabled == b.enabled && a.qq == b.qq && a.wechat == b.wechat && a.telegram == b.telegram && a.preview == b.preview;
 }
 bool PackageIdentity() {
     UINT32 length = 0;
@@ -57,6 +57,7 @@ bool ApplicationWindow(HWND window, std::string_view source) {
     if (!IsWindow(window) || GetAncestor(window, GA_ROOT) != window) return false;
     const auto path = Executable(window);
     if (source == "wechat") return IsWeChatExecutablePath(path);
+    if (source == "telegram") return IsTelegramExecutablePath(path);
     return source == "qq" && IsQQExecutablePath(path);
 }
 struct ShellProperty {
@@ -137,6 +138,12 @@ bool IsWeChatExecutablePath(std::wstring_view path) {
     const auto name = Lower(path.substr(slash == std::wstring_view::npos ? 0 : slash + 1));
     return name == L"wechat.exe" || name == L"weixin.exe";
 }
+bool IsTelegramExecutablePath(std::wstring_view path) {
+    if (path.empty() || path.size() > 32767) return false;
+    const auto slash = path.find_last_of(L"\\/");
+    const auto name = Lower(path.substr(slash == std::wstring_view::npos ? 0 : slash + 1));
+    return name == L"telegram.exe";
+}
 bool MatchesInstalledNotificationApp(std::string_view source, std::wstring_view identity, std::wstring_view target) {
     // A desktop shortcut has an absolute local executable target. Accept a
     // DOS path and reject notification URLs, arguments and remote shares.
@@ -146,6 +153,7 @@ bool MatchesInstalledNotificationApp(std::string_view source, std::wstring_view 
         target.find(L'\0') != std::wstring_view::npos || identity.find(L'\0') != std::wstring_view::npos)
         return false;
     if (source == "qq") return IsQQNotificationSource(identity) && IsQQExecutablePath(target);
+    if (source == "telegram") return IsTelegramExecutablePath(target) && Lower(identity) == Lower(target);
     return source == "wechat" && IsWeChatExecutablePath(target) && Lower(identity) == Lower(target);
 }
 QQNotificationChannel SelectQQNotificationChannel(bool enabled, bool /*packaged*/,
@@ -198,7 +206,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
     bool done = false;
     bool qqAttention = false, qqDenied = false, qqAccessAllowed = false;
     UINT shellMessage = 0;
-    ULONGLONG lastWechat = 0, lastQQ = 0;
+    ULONGLONG lastWechat = 0, lastTelegram = 0, lastQQ = 0;
     std::deque<std::string> failures;
 
     void Failure(const char* stage, HRESULT code) {
@@ -240,17 +248,20 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
         { std::lock_guard lock(mutex); current = options; allowQQ = qqAttention; }
         if (!current.enabled) return;
         const bool qq = current.qq && allowQQ && ApplicationWindow(window, "qq");
-        if (!qq && (!current.wechat || !ApplicationWindow(window, "wechat"))) return;
+        const bool wechat = !qq && current.wechat && ApplicationWindow(window, "wechat");
+        const bool telegram = !qq && !wechat && current.telegram && ApplicationWindow(window, "telegram");
+        if (!qq && !wechat && !telegram) return;
         // An attention event means only that the app requested attention. It
         // is not a message count and provides no access to chat text. QQ uses
         // this only when the system channel is unavailable, never after denial.
         const auto now = GetTickCount64();
         std::lock_guard lock(mutex);
-        if (stopped || !options.enabled || (qq ? !options.qq || !qqAttention : !options.wechat)) return;
-        auto& last = qq ? lastQQ : lastWechat;
+        if (stopped || !options.enabled ||
+            (qq ? (!options.qq || !qqAttention) : wechat ? !options.wechat : !options.telegram)) return;
+        auto& last = qq ? lastQQ : (wechat ? lastWechat : lastTelegram);
         if (last && now - last < 30000) return;
         last = now;
-        const auto source = qq ? "qq" : "wechat";
+        const auto source = qq ? "qq" : (wechat ? "wechat" : "telegram");
         Queue({source, std::string(source) + ":attention:" + std::to_string(now), {}, {}});
     }
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -436,7 +447,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
             NotificationReceiverOptions current; std::uint64_t expected; std::int64_t listenSince;
             {
                 std::unique_lock lock(mutex);
-                if (!options.enabled || (!options.qq && !options.wechat)) {
+                if (!options.enabled || (!options.qq && !options.wechat && !options.telegram)) {
                     // Tear down before sleeping as well as after a pump. A
                     // disable can arrive between the last pump and this lock.
                     lock.unlock();
@@ -444,7 +455,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
                     if (subscribed) { try { listener.NotificationChanged(subscription); } catch (...) {} subscribed = false; }
                     listener = nullptr; deduplicator.Reset(winrt::clock::now().time_since_epoch().count());
                     lock.lock();
-                    wake.wait(lock, [this] { return stopped || (options.enabled && (options.qq || options.wechat)); });
+                    wake.wait(lock, [this] { return stopped || (options.enabled && (options.qq || options.wechat || options.telegram)); });
                 }
                 if (stopped) break;
                 current = options; expected = generation; listenSince = listeningSince;
@@ -452,7 +463,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
             if (observed != expected) {
                 if (subscribed) { try { listener.NotificationChanged(subscription); } catch (...) {} subscribed = false; }
                 deduplicator.Reset(listenSince);
-                nextRead = 0; nextAttentionAttempt = 0; observed = expected; lastWechat = lastQQ = 0;
+                nextRead = 0; nextAttentionAttempt = 0; observed = expected; lastWechat = lastTelegram = lastQQ = 0;
                 eventsUnavailable = false;
                 failures.clear();
             }
@@ -559,7 +570,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
                 }
                 }
             }
-            const bool attentionWanted = current.wechat || channel == QQNotificationChannel::Attention;
+            const bool attentionWanted = current.wechat || current.telegram || channel == QQNotificationChannel::Attention;
             if (attentionWanted) {
                 if (!attentionWindow && GetTickCount64() >= nextAttentionAttempt) {
                     nextAttentionAttempt = GetTickCount64() + 30000;
@@ -575,6 +586,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
                     state.qqRealtime = channel == QQNotificationChannel::System && subscribed && qqAccessAllowed;
                     qqAttention = channel == QQNotificationChannel::Attention;
                     if (current.wechat) state.wechat = attentionWindow ? "listening" : "error";
+                    if (current.telegram) state.telegram = attentionWindow ? "listening" : "error";
                     if (state.qq != "requesting") {
                         switch (channel) {
                         case QQNotificationChannel::Disabled: state.qq = "disabled"; break;
@@ -600,7 +612,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
             }
             // Disabling must destroy listeners before going back to idle.
             bool inactive;
-            { std::lock_guard lock(mutex); inactive = !options.enabled || (!options.qq && !options.wechat); }
+            { std::lock_guard lock(mutex); inactive = !options.enabled || (!options.qq && !options.wechat && !options.telegram); }
             if (inactive) {
                 if (attentionWindow) { DeregisterShellHookWindow(attentionWindow); DestroyWindow(attentionWindow); attentionWindow = nullptr; }
                 if (subscribed) { try { listener.NotificationChanged(subscription); } catch (...) {} subscribed = false; }
@@ -628,6 +640,7 @@ void IslandNotificationReceiver::Configure(NotificationReceiverOptions next) {
         impl_->state.qqRealtime = false; impl_->qqAccessAllowed = false;
         impl_->state.qq = !next.enabled || !next.qq ? "disabled" : "access-required";
         impl_->state.wechat = !next.enabled || !next.wechat ? "disabled" : "starting";
+        impl_->state.telegram = !next.enabled || !next.telegram ? "disabled" : "starting";
     }
     impl_->Wake();
 }
@@ -657,12 +670,13 @@ std::vector<ReceivedIslandNotification> IslandNotificationReceiver::Drain() {
     return result;
 }
 bool IslandNotificationReceiver::OpenApp(std::string_view source, NotificationOpenOrigin origin) {
-    if (source != "qq" && source != "wechat") return false;
+    if (source != "qq" && source != "wechat" && source != "telegram") return false;
     {
         std::lock_guard lock(impl_->mutex);
         if (impl_->stopped) return false;
         if (origin == NotificationOpenOrigin::Popup &&
-            (!impl_->options.enabled || (source == "qq" ? !impl_->options.qq : !impl_->options.wechat))) return false;
+            (!impl_->options.enabled ||
+             (source == "qq" ? !impl_->options.qq : source == "wechat" ? !impl_->options.wechat : !impl_->options.telegram))) return false;
     }
     struct Search { std::string_view source; HWND window = nullptr; } search{source};
     EnumWindows([](HWND window, LPARAM data) -> BOOL {
