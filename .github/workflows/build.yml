@@ -19,6 +19,29 @@ jobs:
         with:
           arch: x64
 
+      - name: Fix build-minimize-hosts.ps1 quoting
+        shell: pwsh
+        run: |
+          $p = 'native-rebuild/platform/windows/minimize_animation/build-minimize-hosts.ps1'
+          $c = Get-Content -LiteralPath $p -Raw
+          $old = @'
+              $command = '""{0}" {1} >nul && set "VSLANG=1033" && cmake -S "{2}" -B "{3}" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl -DBUILD_TESTING={4} && cmake --build "{3}" --target {5} --parallel 2"' -f $vcvars,$machine,$source,$build,$testing,$targets
+              & $env:COMSPEC /d /s /c $command *> $buildLog
+          '@.Trim()
+          $new = @'
+              $cmdFile = Join-Path $output "minimize-host-build-$bits.cmd"
+              @(
+                  '@echo off'
+                  ('call "{0}" {1} >nul || exit /b 1' -f $vcvars, $machine)
+                  'set "VSLANG=1033"'
+                  ('cmake -S "{0}" -B "{1}" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl -DBUILD_TESTING={2} || exit /b 1' -f $source, $build, $testing)
+                  ('cmake --build "{0}" --target {1} --parallel 2 || exit /b 1' -f $build, $targets)
+              ) | Set-Content -LiteralPath $cmdFile -Encoding ASCII
+              & $env:COMSPEC /d /c $cmdFile *> $buildLog
+          '@.Trim()
+          if (-not $c.Contains($old)) { throw 'Pattern not found' }
+          $c.Replace($old, $new) | Set-Content -LiteralPath $p -Encoding UTF8
+
       - name: Configure CMake (windows-release)
         shell: cmd
         run: |
