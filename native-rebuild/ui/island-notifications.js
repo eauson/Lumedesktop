@@ -5,7 +5,7 @@ import {defaultIslandNotificationPreferences,validIslandNotificationValue} from 
 
 const careEnabled=p=>p.waterEnabled||p.standEnabled||p.sleepEnabled||p.offWorkEnabled;
 const weatherEnabled=p=>p.weatherSevere||p.weatherRain||p.weatherTemperatureDrop;
-const limits={waterIntervalMinutes:[15,240],waterGoal:[1,20],standIntervalMinutes:[15,240],sleepLeadMinutes:[0,120],temperatureDropDegrees:[1,15]};
+const limits={waterIntervalMinutes:[15,240],waterGoal:[1,20],standIntervalMinutes:[15,240],sleepLeadMinutes:[0,120],temperatureDropDegrees:[1,15],messageCooldownSeconds:[0,300]};
 const preferenceOf=state=>({...defaultIslandNotificationPreferences(),...state.islandNotifications?.preferences});
 const busy=state=>['loading','saving','unavailable'].includes(state.islandNotificationsStatus);
 const svg=body=>'<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">'+body+'</svg>';
@@ -13,6 +13,7 @@ const icons={
   lock:svg('<rect x="6" y="10" width="12" height="10" rx="2.5"/><path d="M8.5 10V7a3.5 3.5 0 0 1 7 0v3m-3.5 4v2"/>'),
   bell:svg('<path d="M5 17h14l-2-3V9a5 5 0 0 0-10 0v5l-2 3Zm5 3h4"/>'),
   update:svg('<path d="M19 8a8 8 0 0 0-13-2L3 9m0-5v5h5m-3 7a8 8 0 0 0 13 2l3-3m0 5v-5h-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>'),
+  cooldown:svg('<circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="1.8"/><path d="M12 8v4l3 2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>'),
 };
 const chevron='<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3 5 5-5 5"/></svg>';
 const icon=name=>'<span class="in-icon in-icon--'+name+'" aria-hidden="true">'+(name==='update'?icons.update:'<img src="assets/notifications/'+name+'.png" alt="" width="40" height="40">')+'</span>';
@@ -71,18 +72,11 @@ function connection(state){
   if(!r)return {tag:t('待接入','Not connected'),text:t('等待桌面宿主提供通知状态。','Waiting for notification status from the desktop host.')};
   if(!r.islandEnabled)return {tag:t('已暂停','Paused'),text:t('开启灵动岛后，再接收已选择的消息提醒。','Turn on the island to receive alerts from the selected apps.')};
   if(!p.messagesQQ&&!p.messagesWeChat&&!p.messagesTelegram)return {tag:t('选择应用','Choose an app'),text:t('选择 QQ、微信或 Telegram 后开始接入。','Select QQ, WeChat, or Telegram to connect alerts.')};
-  if(p.messagesQQ&&r.qq==='attention'&&p.messagesWeChat&&r.wechat==='error')return {tag:t('部分已开启','Partly connected'),text:t('QQ 注意提醒已开启；微信暂时连接失败，稍后会自动重试。','QQ attention alerts are on. WeChat could not connect and will retry automatically.')};
-  if(!p.messagesQQ&&((p.messagesWeChat&&r.wechat==='starting')||(p.messagesTelegram&&r.telegram==='starting')))return {tag:t('正在连接','Connecting'),text:t('正在连接应用任务栏注意提示。','Connecting to app taskbar attention alerts.')};
-  if(p.messagesQQ){
-    if(r.qq==='package-required')return {tag:t('QQ 通知暂不可用','QQ unavailable'),text:t('Windows 通知与应用提醒暂不可用，请稍后重试。','Windows notifications and app attention alerts are unavailable. Please try again later.')};
-    if(r.qq==='access-required'||r.qq==='requesting')return {tag:t('正在连接','Connecting'),text:t('正在连接 QQ 应用提醒。','Connecting to QQ app alerts.')};
-    if(r.qq==='denied')return {tag:t('QQ 暂不可用','QQ unavailable'),text:t('QQ 消息提醒暂不可用。','QQ message alerts are unavailable.')};
-    if(r.qq==='error')return {tag:t('QQ 暂不可用','QQ unavailable'),text:t('Windows 通知连接失败，稍后会自动重试。','Could not connect to Windows notifications. Retrying automatically.')};
-    if(r.qq==='attention')return {tag:t('仅应用提醒','App alerts only'),text:p.messagesWeChat&&r.wechat==='listening'?t('QQ 或微信有新提醒时显示在灵动岛上，不显示消息摘要。','QQ and WeChat alerts appear on the island without message previews.'):t('QQ 有新提醒时显示在灵动岛上，不显示消息摘要。','QQ alerts appear on the island without message previews.')};
-  }
+  if((p.messagesQQ&&r.qq==='starting')||(p.messagesWeChat&&r.wechat==='starting')||(p.messagesTelegram&&r.telegram==='starting'))return {tag:t('正在连接','Connecting'),text:t('正在连接应用任务栏注意提示。','Connecting to app taskbar attention alerts.')};
+  if(p.messagesQQ&&r.qq==='error')return {tag:t('QQ 暂不可用','QQ unavailable'),text:t('暂时无法订阅 QQ 的任务栏注意提示。','QQ taskbar attention alerts could not be subscribed to.')};
   if(p.messagesWeChat&&r.wechat==='error')return {tag:t('微信暂不可用','WeChat unavailable'),text:t('暂时无法订阅微信的任务栏注意提示。','WeChat taskbar attention alerts could not be subscribed to.')};
   if(p.messagesTelegram&&r.telegram==='error')return {tag:t('Telegram 暂不可用','Telegram unavailable'),text:t('暂时无法订阅 Telegram 的任务栏注意提示。','Telegram taskbar attention alerts could not be subscribed to.')};
-  return {tag:t('接收已开启','Listening'),text:p.messagesQQ&&(p.messagesWeChat||p.messagesTelegram)?t('QQ 接收系统通知；其他已选应用仅提示有新提醒。','QQ uses Windows notifications; other selected apps signal attention alerts.'):p.messagesQQ?t('接收 QQ 发送到 Windows 的通知。','Receiving notifications that QQ submits to Windows.'):t('接收已选应用的任务栏注意提示，不读取聊天正文。','Listening for taskbar attention alerts without reading chat content.')};
+  return {tag:t('接收已开启','Listening'),text:t('接收已选应用的任务栏注意提示，不读取聊天正文。','Listening for taskbar attention alerts without reading chat content.')};
 }
 function syncConnection(page,state){
   const info=connection(state),r=state.islandNotifications?.runtime,p=preferenceOf(state);
@@ -125,10 +119,10 @@ export function islandNotificationsPage(state){
     moduleHead(t('消息通知','Messages'),''),
     '<div class="in-card">',
     row({id:'update',key:'updateEnabled',label:t('Lume 更新提醒','Lume update reminders'),p,disabled}),
-    row({id:'qq',key:'messagesQQ',label:t('QQ 通知','QQ notifications'),hint:t('接收 QQ 的系统通知或注意提示','QQ system notifications or attention alerts'),group:'messages',p,disabled}),
+    row({id:'qq',key:'messagesQQ',label:t('QQ 提醒','QQ alerts'),hint:t('仅提示应用有新提醒，不读取聊天正文','App attention alerts without reading chat content'),group:'messages',p,disabled}),
     row({id:'wechat',key:'messagesWeChat',label:t('微信提醒','WeChat alerts'),hint:t('仅提示应用有新提醒，不读取聊天正文','App attention alerts without reading chat content'),group:'messages',p,disabled}),
     row({id:'telegram',key:'messagesTelegram',label:t('Telegram 提醒','Telegram alerts'),hint:t('仅提示应用有新提醒，不读取聊天正文','App attention alerts without reading chat content'),group:'messages',p,disabled}),
-    row({id:'preview',key:'messagePreview',label:t('显示消息摘要','Show message preview'),hint:t('仅对支持内容预览的通知生效，默认关闭','For notifications that support previews; off by default'),group:'messages',p,disabled}),
+    '<div class="in-row-shell" data-island-notification-row="messageCooldownSeconds"><div class="in-row"><span class="in-icon in-icon--update" aria-hidden="true">'+icons.cooldown+'</span><div class="in-row__text"><span class="in-row__label">'+t('通知间隔','Notification interval')+'</span><small>'+t('同一应用两次弹窗的最短间隔（0 表示不限制）','Minimum seconds between alerts per app (0 for no limit)')+'</small></div><div class="in-row__controls"><span class="in-field__input" style="width:92px"><input type="number" min="0" max="300" step="1" value="'+h(p.messageCooldownSeconds)+'" inputmode="numeric" data-island-notification-key="messageCooldownSeconds" aria-label="'+h(t('通知间隔','Notification interval'))+'"'+disabledAttr(disabled)+'><span>'+t('秒','s')+'</span></span></div></div></div>',
     '<div class="in-connection"><span class="in-connection__symbol">'+icons.bell+'</span><div><div class="in-connection__heading"><span>'+t('消息状态','Message status')+'</span><span class="in-state-tag" data-island-notification-connection-tag>'+h(connection(state).tag)+'</span></div><p data-island-notification-connection-text>'+h(connection(state).text)+'</p></div></div></div>',
     '<div class="in-preview" aria-label="'+t('通知样式示例','Notification appearance example')+'"><div class="in-preview__label"><span>'+t('在灵动岛上','On your island')+'</span><span>'+t('样式预览','Appearance preview')+'</span></div><div class="in-preview__stage"><div class="in-preview__pill"><span class="in-preview__app">'+icons.bell+'</span><div><strong>'+t('有一条新消息','You have a new message')+'</strong><span>'+t('轻点打开对应应用','Open the app with a click')+'</span></div><span class="in-preview__dot"></span></div></div></div></section>',
     '</div>',
@@ -192,6 +186,7 @@ export function mountIslandNotifications(root,{getState,send}){
     if(control&&root.contains(control)&&enabledControl(control))control.setAttribute('data-notification-editing','');
   };
   const keydown=event=>{
+    if(event.key==='Enter'){const c=event.target.closest('input[data-island-notification-key]');if(c&&root.contains(c))c.blur();return;}
     if(event.key!=='Escape')return;
     const panel=event.target.closest('[data-island-notification-panel]');if(!panel||!root.contains(panel))return;
     panel.hidden=true;const button=root.querySelector('[data-island-notification-editor="'+panel.dataset.islandNotificationPanel+'"]');button?.setAttribute('aria-expanded','false');button?.focus();event.preventDefault();

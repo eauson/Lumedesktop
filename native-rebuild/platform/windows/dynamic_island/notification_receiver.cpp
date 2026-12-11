@@ -31,7 +31,7 @@ using Access = UserNotificationListenerAccessStatus;
 constexpr std::size_t MaxPending = 16, MaxBaseline = 1024;
 constexpr UINT WakeMessage = WM_APP + 0x361;
 bool Same(const NotificationReceiverOptions& a, const NotificationReceiverOptions& b) {
-    return a.enabled == b.enabled && a.qq == b.qq && a.wechat == b.wechat && a.telegram == b.telegram && a.preview == b.preview;
+    return a.enabled == b.enabled && a.qq == b.qq && a.wechat == b.wechat && a.telegram == b.telegram && a.preview == b.preview && a.cooldownSeconds == b.cooldownSeconds;
 }
 bool PackageIdentity() {
     UINT32 length = 0;
@@ -259,7 +259,8 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
         if (stopped || !options.enabled ||
             (qq ? (!options.qq || !qqAttention) : wechat ? !options.wechat : !options.telegram)) return;
         auto& last = qq ? lastQQ : (wechat ? lastWechat : lastTelegram);
-        if (last && now - last < 30000) return;
+        const ULONGLONG cooldownMs = static_cast<ULONGLONG>(std::clamp(options.cooldownSeconds, 0, 300)) * 1000ULL;
+        if (cooldownMs > 0 && last && now - last < cooldownMs) return;
         last = now;
         const auto source = qq ? "qq" : (wechat ? "wechat" : "telegram");
         Queue({source, std::string(source) + ":attention:" + std::to_string(now), {}, {}});
@@ -467,110 +468,18 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
                 eventsUnavailable = false;
                 failures.clear();
             }
-            if (!current.qq) {
-                if (subscribed) { try { listener.NotificationChanged(subscription); } catch (...) {} subscribed = false; }
-                listener = nullptr; deduplicator.Reset(winrt::clock::now().time_since_epoch().count());
+            if (subscribed) { try { listener.NotificationChanged(subscription); } catch (...) {} subscribed = false; }
+            listener = nullptr;
+            {
                 std::lock_guard lock(mutex);
-                channel = QQNotificationChannel::Disabled;
-                if (expected == generation) { state.qq = "disabled"; state.qqRealtime = false; qqAttention = false; }
-            } else if (!apartment) {
-                channel = SelectQQNotificationChannel(true, packaged, QQNotificationAccess::Unavailable, false);
-            } else {
-                if (subscribed && listener) ProcessEvents(listener, current, expected, deduplicator);
-                if (dirty.exchange(false) || GetTickCount64() >= nextRead) {
-                const auto readStarted = GetTickCount64();
-                nextRead = readStarted + 5000;
-                auto observedAccess = QQNotificationAccess::Unavailable;
-                const char* stage = "listener-current";
-                try {
-                    if (!listener) listener = UserNotificationListener::Current();
-                    stage = "access-status";
-                    const auto access = listener.GetAccessStatus();
-                    observedAccess = access == Access::Allowed ? QQNotificationAccess::Allowed :
-                        access == Access::Denied ? QQNotificationAccess::Denied : QQNotificationAccess::Unspecified;
-                    {
-                        std::lock_guard lock(mutex);
-                        if (expected == generation) {
-                            qqDenied = access == Access::Denied;
-                            qqAccessAllowed = access == Access::Allowed;
-                            if (state.qq != "requesting" && access != Access::Allowed) state.qq = AccessName(access);
-                        }
-                        if (access != Access::Allowed) { ClearSource("qq"); notificationEvents.clear(); state.qqRealtime = false; }
-                    }
-                    if (access == Access::Allowed) {
-                        if (!subscribed && !eventsUnavailable) {
-                            const std::weak_ptr<Impl> weak = shared_from_this();
-                            try {
-                                subscription = listener.NotificationChanged([weak, expected](auto&&, UserNotificationChangedEventArgs const& args) noexcept {
-                                    try {
-                                        const auto kind = args.ChangeKind();
-                                        if (kind != UserNotificationChangedKind::Added && kind != UserNotificationChangedKind::Removed) return;
-                                        if (const auto self = weak.lock()) {
-                                            const auto id = args.UserNotificationId();
-                                            {
-                                                std::lock_guard lock(self->mutex);
-                                                if (self->stopped || self->generation != expected || !self->options.enabled || !self->options.qq || self->qqDenied) return;
-                                                const bool removed = kind == UserNotificationChangedKind::Removed;
-                                                if (removed) {
-                                                    if (!self->removedNotificationIds.count(id)) {
-                                                        if (self->removedNotificationOrder.size() == 64) {
-                                                            self->removedNotificationIds.erase(self->removedNotificationOrder.front());
-                                                            self->removedNotificationOrder.pop_front();
-                                                        }
-                                                        self->removedNotificationIds.insert(id); self->removedNotificationOrder.push_back(id);
-                                                    }
-                                                    const auto prefix = "qq:" + std::to_string(id) + ":";
-                                                    self->pending.erase(std::remove_if(self->pending.begin(), self->pending.end(), [&](const auto& notice) {
-                                                        return notice.id.compare(0, prefix.size(), prefix) == 0;
-                                                    }), self->pending.end());
-                                                    if (self->pending.empty()) self->wakePosted = false;
-                                                } else {
-                                                    self->removedNotificationIds.erase(id);
-                                                    self->removedNotificationOrder.erase(std::remove(self->removedNotificationOrder.begin(), self->removedNotificationOrder.end(), id), self->removedNotificationOrder.end());
-                                                }
-                                                // Supersede duplicate additions; a removal also cancels
-                                                // additions not yet passed to GetNotification.
-                                                self->notificationEvents.erase(std::remove_if(self->notificationEvents.begin(), self->notificationEvents.end(),
-                                                    [id](const auto& event) { return event.id == id; }), self->notificationEvents.end());
-                                                if (self->notificationEvents.size() == 64) { self->notificationEvents.pop_front(); self->dirty = true; }
-                                                self->notificationEvents.push_back({id, expected, GetTickCount64(), removed});
-                                            }
-                                            self->Wake();
-                                        }
-                                    } catch (...) {}
-                                });
-                                subscribed = true;
-                            } catch (...) { eventsUnavailable = true; Failure("subscribe", winrt::to_hresult()); }
-                        }
-                        stage = "snapshot";
-                        const bool usable = ReadQQ(listener, current, expected, deduplicator, subscribed, stage);
-                        channel = SelectQQNotificationChannel(true, packaged, observedAccess, usable);
-                        // Some desktop environments allow the public snapshot
-                        // API but reject the change event. Keep that working
-                        // channel with bounded, content-filtered synchronization.
-                        const auto finished = GetTickCount64();
-                        nextRead = eventsUnavailable ? std::max(readStarted + 1000, finished + 100) : finished + 5000;
-                    } else {
-                        if (subscribed) { listener.NotificationChanged(subscription); subscribed = false; }
-                        deduplicator.Reset(winrt::clock::now().time_since_epoch().count());
-                        channel = SelectQQNotificationChannel(true, packaged, observedAccess, false);
-                    }
-                } catch (...) {
-                    const auto code = winrt::to_hresult();
-                    Failure(stage, code);
-                    if (code == E_ACCESSDENIED) {
-                        observedAccess = QQNotificationAccess::Denied;
-                        InvalidateQQEvents(expected, true);
-                    }
-                    if (subscribed) { try { listener.NotificationChanged(subscription); } catch (...) {} subscribed = false; }
-                    listener = nullptr; deduplicator.Reset(winrt::clock::now().time_since_epoch().count());
-                    { std::lock_guard lock(mutex); if (expected == generation) { notificationEvents.clear(); state.qqRealtime = false; } }
-                    channel = SelectQQNotificationChannel(true, packaged, observedAccess, false);
-                    nextRead = GetTickCount64() + 5000;
-                }
+                if (expected == generation) {
+                    notificationEvents.clear();
+                    state.qqRealtime = false;
+                    qqAttention = current.qq;
+                    if (!current.qq) state.qq = "disabled";
                 }
             }
-            const bool attentionWanted = current.wechat || current.telegram || channel == QQNotificationChannel::Attention;
+            const bool attentionWanted = current.qq || current.wechat || current.telegram;
             if (attentionWanted) {
                 if (!attentionWindow && GetTickCount64() >= nextAttentionAttempt) {
                     nextAttentionAttempt = GetTickCount64() + 30000;
@@ -582,30 +491,16 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
             {
                 std::lock_guard lock(mutex);
                 if (expected == generation) {
-                    if (current.qq && qqDenied) channel = QQNotificationChannel::Attention;
-                    state.qqRealtime = channel == QQNotificationChannel::System && subscribed && qqAccessAllowed;
-                    qqAttention = channel == QQNotificationChannel::Attention;
+                    state.qqRealtime = false;
+                    qqAttention = current.qq;
+                    if (current.qq) state.qq = attentionWindow ? "listening" : "error";
                     if (current.wechat) state.wechat = attentionWindow ? "listening" : "error";
                     if (current.telegram) state.telegram = attentionWindow ? "listening" : "error";
-                    if (state.qq != "requesting") {
-                        switch (channel) {
-                        case QQNotificationChannel::Disabled: state.qq = "disabled"; break;
-                        case QQNotificationChannel::System: state.qq = "connected"; break;
-                        case QQNotificationChannel::Denied: state.qq = "denied"; ClearSource("qq"); break;
-                        case QQNotificationChannel::AccessRequired: state.qq = "access-required"; break;
-                        case QQNotificationChannel::Attention: state.qq = attentionWindow ? "attention" : "package-required"; break;
-                        default: state.qq = "error"; ClearSource("qq"); break;
-                        }
-                    }
                 }
             }
             // Shell notifications are event driven. The five-second QQ sync
             // repairs a missed change event and rechecks permission revocation.
-            DWORD waitMilliseconds = 500;
-            if (current.qq && apartment) {
-                const auto now = GetTickCount64();
-                waitMilliseconds = nextRead > now ? static_cast<DWORD>(std::min<ULONGLONG>(500, nextRead - now)) : 0;
-            }
+            const DWORD waitMilliseconds = 500;
             MsgWaitForMultipleObjectsEx(0, nullptr, waitMilliseconds, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
                 if (message.message != WakeMessage) { TranslateMessage(&message); DispatchMessageW(&message); }
@@ -638,7 +533,7 @@ void IslandNotificationReceiver::Configure(NotificationReceiverOptions next) {
         impl_->removedNotificationIds.clear(); impl_->removedNotificationOrder.clear();
         impl_->listeningSince = winrt::clock::now().time_since_epoch().count();
         impl_->state.qqRealtime = false; impl_->qqAccessAllowed = false;
-        impl_->state.qq = !next.enabled || !next.qq ? "disabled" : "access-required";
+        impl_->state.qq = !next.enabled || !next.qq ? "disabled" : "starting";
         impl_->state.wechat = !next.enabled || !next.wechat ? "disabled" : "starting";
         impl_->state.telegram = !next.enabled || !next.telegram ? "disabled" : "starting";
     }

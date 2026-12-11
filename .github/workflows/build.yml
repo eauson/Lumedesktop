@@ -47,7 +47,7 @@ jobs:
         run: |
           chcp 65001
           cd native-rebuild
-          cmake --preset windows-release
+          cmake --preset windows-release -DBUILD_TESTING=OFF
 
       - name: Build Lume Desktop (windows-release)
         shell: cmd
@@ -60,5 +60,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: LumeDesktop-win64-telegram
-          path: build-artifacts/native-rebuild/release/
+          path: |
+            build-artifacts/native-rebuild/release/*.exe
+            build-artifacts/native-rebuild/release/*.dll
+            build-artifacts/native-rebuild/release/ui/
+            build-artifacts/native-rebuild/release/taskbar-runtime/
           retention-days: 14

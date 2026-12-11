@@ -13,6 +13,7 @@
 namespace lume::platform::windows {
 struct NotificationReceiverOptions {
     bool enabled = false, qq = false, wechat = false, telegram = false, preview = false;
+    int cooldownSeconds = 30;
 };
 struct NotificationReceiverState {
     // QQ: disabled, package-required, access-required, requesting, denied,

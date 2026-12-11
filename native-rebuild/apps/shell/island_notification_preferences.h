@@ -25,7 +25,7 @@ struct IslandNotificationSettings {
     bool messagesQQ = false;
     bool messagesWeChat = false;
     bool messagesTelegram = false;
-    bool messagePreview = false;
+    int messageCooldownSeconds = 30;
     bool updateEnabled = true;
 };
 

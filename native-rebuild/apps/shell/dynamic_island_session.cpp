@@ -595,7 +595,7 @@ struct DynamicIslandSession::Impl {
         const auto text=base.empty()?notificationPreferences.State():std::wstring(base);
         auto state=nlohmann::json::parse(text);const auto runtime=NotificationRuntime();
         const auto& p=notificationPreferences.Snapshot();
-        const bool receiving=notificationsEnabled&&((p.messagesQQ&&(runtime["qq"]=="connected"||runtime["qq"]=="attention"))||(p.messagesWeChat&&runtime["wechat"]=="listening")||(p.messagesTelegram&&runtime["telegram"]=="listening"));
+        const bool receiving=notificationsEnabled&&((p.messagesQQ&&runtime["qq"]=="listening")||(p.messagesWeChat&&runtime["wechat"]=="listening")||(p.messagesTelegram&&runtime["telegram"]=="listening"));
         state["runtime"]=runtime;state["receiving"]=receiving;state["availability"]=receiving?"ready":"not-connected";
         const auto encoded=state.dump(-1,' ',true);return {encoded.begin(),encoded.end()};
     }
@@ -791,7 +791,7 @@ struct DynamicIslandSession::Impl {
         notificationsEnabled=enabled;
         const auto& p=notificationPreferences.Snapshot();
         SyncNotificationWake(enabled&&(p.messagesQQ||p.messagesWeChat||p.messagesTelegram||(p.offWorkEnabled&&p.offWorkStyle=="squidward")));
-        notificationReceiver.Configure({enabled,p.messagesQQ,p.messagesWeChat,p.messagesTelegram,p.messagePreview});
+        notificationReceiver.Configure({enabled,p.messagesQQ,p.messagesWeChat,p.messagesTelegram,false,p.messageCooldownSeconds});
         if(clear||!enabled)ClearNotifications();
         if(!enabled){auto configured=p;configured.waterEnabled=configured.standEnabled=configured.sleepEnabled=configured.offWorkEnabled=false;
             configured.weatherSevere=configured.weatherRain=configured.weatherTemperatureDrop=false;reminderScheduler.Tick(configured,NotificationContext());}
@@ -818,7 +818,7 @@ struct DynamicIslandSession::Impl {
         ScheduleOffWorkTimer();
         auto tick=NotificationContext();
         const auto receiverState=notificationReceiver.Snapshot();
-        if(((lastReceiverState.qq=="connected"||lastReceiverState.qq=="attention")&&receiverState.qq!="connected"&&receiverState.qq!="attention")||
+        if((lastReceiverState.qq=="listening"&&receiverState.qq!="listening")||
             (lastReceiverState.wechat=="listening"&&receiverState.wechat!="listening")||
             (lastReceiverState.telegram=="listening"&&receiverState.telegram!="listening"))ClearNotifications();
         lastReceiverState=receiverState;
@@ -840,8 +840,8 @@ struct DynamicIslandSession::Impl {
             if(message.source=="qq"?!p.messagesQQ:message.source=="wechat"?!p.messagesWeChat:!p.messagesTelegram)continue;
             const auto source=message.source;
             diag::Log("island-notifications","received source="+source);
-            if(message.title.empty())message.title=source=="qq"?(english?L"QQ notification":L"QQ 通知"):source=="wechat"?(english?L"WeChat alert":L"微信提醒"):(english?L"Telegram alert":L"Telegram 提醒");
-            if(message.body.empty())message.body=source=="qq"?(receiverState.qq=="attention"?(english?L"QQ needs your attention. Click to open.":L"QQ 请求你的注意，轻点打开应用"):(english?L"New notification. Click to open QQ.":L"有新通知，轻点打开 QQ")):source=="wechat"?(english?L"WeChat needs your attention. Click to open.":L"微信请求你的注意，轻点打开应用"):(english?L"Telegram needs your attention. Click to open.":L"Telegram 请求你的注意，轻点打开应用");
+            if(message.title.empty())message.title=source=="qq"?(english?L"QQ alert":L"QQ 提醒"):source=="wechat"?(english?L"WeChat alert":L"微信提醒"):(english?L"Telegram alert":L"Telegram 提醒");
+            if(message.body.empty())message.body=source=="qq"?(english?L"QQ needs your attention. Click to open.":L"QQ 请求你的注意，轻点打开应用"):source=="wechat"?(english?L"WeChat needs your attention. Click to open.":L"微信请求你的注意，轻点打开应用"):(english?L"Telegram needs your attention. Click to open.":L"Telegram 请求你的注意，轻点打开应用");
             QueueNotification({std::move(message.id),std::move(message.title),std::move(message.body),[this,source]{notificationReceiver.OpenApp(source);},source,source});
         }
         const auto now=Now();

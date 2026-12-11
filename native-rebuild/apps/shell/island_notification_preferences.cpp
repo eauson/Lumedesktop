@@ -17,7 +17,6 @@ constexpr std::array Flags{
     Flag{"weatherRain", &Preferences::weatherRain}, Flag{"weatherTemperatureDrop", &Preferences::weatherTemperatureDrop},
     Flag{"messagesQQ", &Preferences::messagesQQ},
     Flag{"messagesWeChat", &Preferences::messagesWeChat}, Flag{"messagesTelegram", &Preferences::messagesTelegram},
-    Flag{"messagePreview", &Preferences::messagePreview},
     Flag{"updateEnabled", &Preferences::updateEnabled}};
 struct Number { const char* key; int Preferences::* member; int minimum, maximum; };
 constexpr std::array Numbers{
@@ -25,7 +24,8 @@ constexpr std::array Numbers{
     Number{"waterGoal", &Preferences::waterGoal, 1, 20},
     Number{"standIntervalMinutes", &Preferences::standIntervalMinutes, 15, 240},
     Number{"sleepLeadMinutes", &Preferences::sleepLeadMinutes, 0, 120},
-    Number{"temperatureDropDegrees", &Preferences::temperatureDropDegrees, 1, 15}};
+    Number{"temperatureDropDegrees", &Preferences::temperatureDropDegrees, 1, 15},
+    Number{"messageCooldownSeconds", &Preferences::messageCooldownSeconds, 0, 300}};
 bool Time(const std::string& value) {
     if (value.size() != 5 || value[2] != ':') return false;
     for (const auto index : {0, 1, 3, 4}) if (value[index] < '0' || value[index] > '9') return false;
@@ -63,16 +63,24 @@ bool DecodeCurrent(const Json& json, Preferences& result) {
     if (!json.is_object()) return false;
     const bool legacy = !json.contains("updateEnabled");
     const bool noTelegram = !json.contains("messagesTelegram");
-    const std::size_t omitted = (legacy ? 1 : 0) + (noTelegram ? 1 : 0);
-    if (json.size() != Flags.size() + Numbers.size() + 3 - omitted) return false;
+    const bool noCooldown = !json.contains("messageCooldownSeconds");
+    const bool hasPreview = json.contains("messagePreview");
+    if (hasPreview && !json["messagePreview"].is_boolean()) return false;
+    const std::size_t omitted = (legacy ? 1 : 0) + (noTelegram ? 1 : 0) + (noCooldown ? 1 : 0);
+    if (json.size() != Flags.size() + Numbers.size() + 3 - omitted + (hasPreview ? 1 : 0)) return false;
     for (const auto& field : Flags)
         if (!json.contains(field.key) &&
             !(legacy && field.member == &Preferences::updateEnabled) &&
             !(noTelegram && field.member == &Preferences::messagesTelegram)) return false;
-    for (const auto& field : Numbers) if (!json.contains(field.key)) return false;
+    for (const auto& field : Numbers)
+        if (!json.contains(field.key) &&
+            !(noCooldown && field.member == &Preferences::messageCooldownSeconds)) return false;
     if (!json.contains("sleepTime") || !json.contains("offWorkTime") || !json.contains("offWorkStyle")) return false;
     Preferences next;
-    for (const auto& item : json.items()) if (!Set(next, item.key(), item.value())) return false;
+    for (const auto& item : json.items()) {
+        if (item.key() == "messagePreview") continue;
+        if (!Set(next, item.key(), item.value())) return false;
+    }
     result = std::move(next); return true;
 }
 bool Decode(const Json& json, Preferences& result) {

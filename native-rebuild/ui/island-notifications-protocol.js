@@ -3,11 +3,11 @@ export const defaultIslandNotificationPreferences=()=>({
   standEnabled:false,standIntervalMinutes:60,sleepEnabled:false,sleepTime:'23:30',sleepLeadMinutes:30,
   offWorkEnabled:false,offWorkTime:'18:00',offWorkStyle:'default',
   weatherSevere:false,weatherRain:false,weatherTemperatureDrop:false,temperatureDropDegrees:5,
-  messagesQQ:false,messagesWeChat:false,messagesTelegram:false,messagePreview:false,
+  messagesQQ:false,messagesWeChat:false,messagesTelegram:false,messageCooldownSeconds:30,
   updateEnabled:true,
 });
 const defaults=defaultIslandNotificationPreferences();
-const ranges={waterIntervalMinutes:[15,240],waterGoal:[1,20],standIntervalMinutes:[15,240],sleepLeadMinutes:[0,120],temperatureDropDegrees:[1,15]};
+const ranges={waterIntervalMinutes:[15,240],waterGoal:[1,20],standIntervalMinutes:[15,240],sleepLeadMinutes:[0,120],temperatureDropDegrees:[1,15],messageCooldownSeconds:[0,300]};
 const exact=(value,keys)=>!!value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===keys.length&&keys.every(key=>Object.hasOwn(value,key));
 export function validIslandNotificationValue(key,value){
   if(!Object.hasOwn(defaults,key))return false;
@@ -22,13 +22,15 @@ export function validIslandNotificationCommand(action,fields={}){
 }
 export function normalizeIslandNotificationPreferences(value){
   const keys=Object.keys(defaults),masters=['careEnabled','weatherEnabled','messagesEnabled'];
-  const priorWithUpdate=keys.filter(key=>key!=='messagesTelegram');
+  const withPreview=[...keys,'messagePreview'];
+  const noCooldown=withPreview.filter(key=>key!=='messageCooldownSeconds');
+  const priorWithUpdate=noCooldown.filter(key=>key!=='messagesTelegram');
   const prior=priorWithUpdate.filter(key=>key!=='updateEnabled');
   const legacy=[...prior.filter(key=>key!=='offWorkStyle'),...masters];
   const older=legacy.filter(key=>key!=='offWorkEnabled'&&key!=='offWorkTime');
-  const current=exact(value,keys)||exact(value,priorWithUpdate)||exact(value,prior);
+  const current=exact(value,keys)||exact(value,withPreview)||exact(value,noCooldown)||exact(value,priorWithUpdate)||exact(value,prior);
   if(!current&&!exact(value,legacy)&&!exact(value,older))return null;
-  if(!Object.entries(value).every(([key,entry])=>masters.includes(key)?typeof entry==='boolean':validIslandNotificationValue(key,entry)))return null;
+  if(!Object.entries(value).every(([key,entry])=>(masters.includes(key)||key==='messagePreview')?typeof entry==='boolean':validIslandNotificationValue(key,entry)))return null;
   const normalized={...defaults};
   for(const key of keys)if(Object.hasOwn(value,key))normalized[key]=value[key];
   if(!current){
@@ -49,12 +51,11 @@ export function validIslandNotificationState(m){
   const runtimeValid=runtime===undefined||exact(runtime,realtime?[...runtimeKeys,'qqRealtime']:runtimeKeys)&&
     typeof runtime.islandEnabled==='boolean'&&['off','active','island-off'].includes(runtime.care)&&
     ['off','active','waiting','island-off'].includes(runtime.weather)&&
-    ['disabled','package-required','access-required','denied','requesting','connected','attention','error'].includes(runtime.qq)&&
+    ['disabled','starting','listening','error'].includes(runtime.qq)&&
     ['disabled','starting','listening','error'].includes(runtime.wechat)&&
     ['disabled','starting','listening','error'].includes(runtime.telegram)&&
-    (!realtime||typeof runtime.qqRealtime==='boolean'&&(!runtime.qqRealtime||
-      runtime.islandEnabled&&preferences?.messagesQQ))&&
-    (!['connected','attention'].includes(runtime.qq)||runtime.islandEnabled&&preferences?.messagesQQ)&&
+    (!realtime||typeof runtime.qqRealtime==='boolean'&&!runtime.qqRealtime)&&
+    (runtime.qq!=='listening'||runtime.islandEnabled&&preferences?.messagesQQ)&&
     (runtime.wechat!=='listening'||runtime.islandEnabled&&preferences?.messagesWeChat)&&
     (runtime.telegram!=='listening'||runtime.islandEnabled&&preferences?.messagesTelegram);
   return !!m&&exact(m,runtime===undefined?keys:[...keys,'runtime'])&&runtimeValid&&
@@ -64,7 +65,7 @@ export function validIslandNotificationState(m){
     ['snapshot','applied'].includes(m.result)&&typeof m.saved==='boolean'&&['','load','save','invalid'].includes(m.error)&&
     ['not-connected','ready'].includes(m.availability)&&typeof m.receiving==='boolean'&&
     (runtime===undefined?m.availability==='not-connected'&&!m.receiving:
-      m.receiving===(runtime.islandEnabled&&(['connected','attention'].includes(runtime.qq)&&preferences.messagesQQ||runtime.wechat==='listening'&&preferences.messagesWeChat||runtime.telegram==='listening'&&preferences.messagesTelegram))&&
+      m.receiving===(runtime.islandEnabled&&(runtime.qq==='listening'&&preferences.messagesQQ||runtime.wechat==='listening'&&preferences.messagesWeChat||runtime.telegram==='listening'&&preferences.messagesTelegram))&&
       m.availability===(m.receiving?'ready':'not-connected'))&&
     (!m.saved||(m.result==='applied'&&!m.error&&m.loaded==='loaded'));
 }
